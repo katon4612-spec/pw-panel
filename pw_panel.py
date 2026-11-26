@@ -521,9 +521,9 @@ class Router:
         return sid, True
 
     def mw_add(self, items, prefix, password, band, start=None):
-        """items: [{"node": 已有节点id} 或 {"link": 分享链接/SOCKS5}]"""
+        """items: [{"node": 已有节点id} / {"link": 分享链接} / {"band": "5G"}（只建 WiFi，不分配节点）]"""
         if not items:
-            raise Err("至少要一个节点")
+            raise Err("至少要建一个 WiFi")
         if len(items) > 32:
             raise Err("一次最多建 32 个 WiFi")
         prefix = (prefix or "").strip()
@@ -565,8 +565,9 @@ class Router:
         by_band = {r["band"]: r for r in radios}
         cnt = {r["id"]: r["count"] for r in radios}
         def pick_radio(i):
-            if band in by_band:
-                return by_band[band]["id"]
+            b = items[i].get("band") or band
+            if b in by_band:
+                return by_band[b]["id"]
             # 自动：5G 优先，单个射频最多 16 个 SSID
             for b in ("5G", "2.4G", "6G", ""):
                 r = by_band.get(b)
@@ -586,8 +587,18 @@ class Router:
                 node_ids[i] = x["id"]
         ids = {x["id"] for x in self.load_config()["nodes"]}
         for nid in node_ids:
-            if nid not in ids:
+            if nid and nid not in ids:
                 raise Err("有节点不存在，请刷新后重试")
+        # 每个射频最多 16 个 SSID
+        need = {}
+        for i in range(len(items)):
+            b = items[i].get("band") or band
+            if b in by_band:
+                need[by_band[b]["id"]] = need.get(by_band[b]["id"], 0) + 1
+        for rid, k in need.items():
+            if cnt.get(rid, 0) + k > 16:
+                rb = next((r["band"] for r in radios if r["id"] == rid), rid)
+                raise Err(f"{rb} 已有 {cnt.get(rid, 0)} 个 WiFi，再加 {k} 个会超过 16 个（一般无线芯片单频段最多 16 个）")
         shunt_id, created = self._ensure_shunt()
         app = self.app
         # 找 lan 防火墙区
@@ -619,7 +630,8 @@ class Router:
             self.ubus("uci", "add", {"config": app, "type": "shunt_rules", "name": name,
                                      "values": {"remarks": name, "network": "tcp,udp", "source": f"10.0.{n}.0/24",
                                                 "domain_list": "regexp:.*", "ip_list": "0.0.0.0/0"}})
-            self.ubus("uci", "set", {"config": app, "section": shunt_id, "values": {name: nid}})
+            if nid:
+                self.ubus("uci", "set", {"config": app, "section": shunt_id, "values": {name: nid}})
             made.append({"n": n, "ssid": ssid, "band": next((r["band"] for r in radios if r["id"] == radio), ""),
                          "node": nid})
         self.ubus("uci", "set", {"config": "firewall", "section": zone_id, "values": {"network": zone_nets}})
@@ -649,7 +661,7 @@ class Router:
         if not info["shunt_id"]:
             raise Err("当前节点不是分流节点，没有多 WiFi 分配可改")
         names = {g["name"] for g in info["groups"]}
-        ids = {n["id"] for n in info["nodes"]} | {"_direct", "_default"}
+        ids = {n["id"] for n in info["nodes"]} | {"_direct", "_default", ""}
         vals = {}
         for k, v in mapping.items():
             if k not in names or v not in ids:
@@ -664,7 +676,11 @@ class Router:
                                          "values": {"remarks": g["name"], "network": "tcp,udp",
                                                     "source": f"10.0.{g['n']}.0/24", "domain_list": "regexp:.*",
                                                     "ip_list": "0.0.0.0/0"}})
-        self.ubus("uci", "set", {"config": self.app, "section": info["shunt_id"], "values": vals})
+        sets = {k: v for k, v in vals.items() if v}
+        for k in [k for k, v in vals.items() if not v]:
+            self.ubus("uci", "delete", {"config": self.app, "section": info["shunt_id"], "option": k})
+        if sets:
+            self.ubus("uci", "set", {"config": self.app, "section": info["shunt_id"], "values": sets})
         self.uci_save(self.app)
         try:
             self.restart()
@@ -1334,6 +1350,26 @@ def api_mw_add(b):
     return res
 
 
+def api_mw_create(b):
+    r = get_router(b["id"])
+    c = client_for(b)
+    items = []
+    for band, n in (b.get("bands") or {}).items():
+        n = int(n or 0)
+        if n < 0 or n > 16:
+            raise Err("每个频段一次 0~16 个")
+        items += [{"band": band}] * n
+    if not items:
+        raise Err("至少要建一个 WiFi")
+    try:
+        res = c.mw_add(items, b.get("prefix"), b.get("password") or "", "auto", b.get("start"))
+    except NETERR:
+        raise Err("创建过程中连接断了，可能已部分生效，请稍后重新打开查看")
+    hist(r, "wifi", f"多WiFi 创建 {len(res['made'])} 个 WiFi（未分配节点）：" + "、".join(
+        f"{m['ssid']}({m['band']})" for m in res["made"]), ok=True)
+    return res
+
+
 def api_mw_set(b):
     r = get_router(b["id"])
     c = client_for(b)
@@ -1874,7 +1910,7 @@ def api_test_notify(_):
 POST_ROUTES = {
     "/api/check": api_check, "/api/nodes": api_nodes, "/api/test_node": api_test_node,
     "/api/switch": api_switch, "/api/add_link": api_add_link, "/api/autofix": api_autofix, "/api/restart": api_restart, "/api/pw_set": api_pw_set, "/api/mw": api_mw, "/api/mw/add": api_mw_add,
-    "/api/mw/set": api_mw_set, "/api/mw/del": api_mw_del, "/api/del_node": api_del_node, "/api/wifi": api_wifi, "/api/wifi/save": api_wifi_save,
+    "/api/mw/set": api_mw_set, "/api/mw/create": api_mw_create, "/api/mw/del": api_mw_del, "/api/del_node": api_del_node, "/api/wifi": api_wifi, "/api/wifi/save": api_wifi_save,
     "/api/router/save": api_router_save, "/api/router/delete": api_router_delete, "/api/batch": api_batch, "/api/reboot": api_reboot,
     "/api/history": api_history, "/api/restore": api_restore,
     "/api/update/check": api_update_check, "/api/update/do": api_update_do, "/api/router/auto": api_auto,
@@ -2090,6 +2126,11 @@ td b{font-weight:600}
 #toast.show{opacity:1;transform:translate(-50%,0)}
 .cur{background:#FBF5F1 !important}
 .mwbar{display:flex;align-items:center;gap:10px;background:var(--pri-t);border:1px solid var(--pri-t2);border-radius:10px;padding:9px 12px;margin-bottom:12px;color:var(--pri-d)}.mwbar button{margin-left:auto}
+.step{border:1px solid var(--line);border-radius:12px;padding:12px 16px 14px;margin-top:12px;background:var(--soft)}
+.sth{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}.sth b{font-family:var(--serif);font-size:16px}
+.stn{width:24px;height:24px;border-radius:50%;background:var(--pri);color:#fff;display:grid;place-items:center;font-weight:700;font-size:13px}
+.bandin{display:flex;gap:16px;flex-wrap:wrap;align-items:center}.bnd{display:flex;gap:8px;align-items:center}
+details.auto{border:1px dashed var(--line2);border-radius:10px;padding:8px 12px;background:#fff}details.auto summary{cursor:pointer;color:var(--pri-d);font-weight:600}
 .mwwarn{background:var(--bad-t);color:var(--bad);border-radius:10px;padding:9px 12px;margin:6px 0 4px}
 .mwbad{background:#FCF1EF !important}.mwtbl{max-height:46vh;overflow:auto;border-radius:12px}
 .mwnodes{max-height:160px;overflow:auto;border:1px solid var(--line2);border-radius:9px;padding:6px 10px;background:#fff}
@@ -2308,65 +2349,88 @@ async function saveNodesSel(btn){const d=NODES,b={};const t=$("selTcp").value;if
  await pwSet(b,(b.tcp?`${d.has_udp?"TCP ":""}节点改为「${name(b.tcp)}」`:"")+(b.udp?(b.tcp?"\n":"")+`UDP 节点改为「${name(b.udp)}」`:""),btn)}
 let WIFI=null;
 async function openWifi(id){openM(R(id).name+" · WiFi",'<p class="muted">正在读取 WiFi 设置…</p>');
- try{const d=await api("/api/wifi",{id});WIFI={id,items:d.items};renderWifi()}catch(e){$("mb").innerHTML=`<p class="bad">${esc(e.message)}</p>`}}
+ try{const d=await api("/api/wifi",{id});WIFI={id,items:d.items};renderWifi()}catch(e){$("mb").innerHTML=`<div class="mwbar"><span>想让不同 WiFi 走不同 IP？</span><button class="sm pri" onclick="openMW('${id}')">多 WiFi 分 IP →</button></div><p class="bad">${esc(e.message)}</p>`}}
 let MW=null;
-async function openMW(id){WIFI=null;openM(R(id).name+" · 多 WiFi 分 IP",'<p class="muted">正在读取网络、无线和 PassWall 分流配置…</p>');
+async function openMW(id){WIFI=null;MW=null;openM(R(id).name+" · 多 WiFi 分 IP",'<p class="muted">正在读取网络、无线和 PassWall 分流配置…</p>');
  try{const d=await api("/api/mw",{id});MW={id,...d,chg:{},lat:{},sel:new Set()};renderMW()}catch(e){$("mb").innerHTML=`<p class="bad">${esc(e.message)}</p>`}}
-function mwOpts(sel){const d=MW;return `<option value="" ${sel?"":"selected"} disabled>（未分配，走直连）</option>`+
+function mwOpts(sel){const d=MW;return `<option value="" ${sel?"":"selected"}>（未分配）</option>`+
  d.nodes.map(n=>`<option value="${esc(n.id)}" ${n.id===sel?"selected":""}>${esc(n.remarks)}</option>`).join("")+`<option value="_direct" ${sel==="_direct"?"selected":""}>直连（不走代理）</option>`}
+function mwCur(g){const d=MW;return d.chg[g.name]!==undefined?d.chg[g.name]:(g.node||g.special||"")}
 function renderMW(){const d=MW;if(!d)return;const nextN=(d.groups.length?Math.max(...d.groups.map(g=>g.n)):0)+1;
- const unassigned=d.groups.filter(g=>!g.node&&g.special!=="_direct").length;
- const head=d.shunt_id?`当前用「<b>${esc(d.shunt_name||d.shunt_id)}</b>」按 WiFi 分流，其他设备默认走：<b>${esc(d.default_node==="_direct"?"直连":((d.nodes.find(n=>n.id===d.default_node)||{}).remarks||d.default_node||"—"))}</b>`
-  :`当前节点是「<b>${esc(d.current_name||"未选择")}</b>」（不是分流节点）。创建多 WiFi 时会自动新建「分流总节点」，<b>其他设备照旧走「${esc(d.current_name||"直连")}」</b>，不受影响。`;
+ const unassigned=d.groups.filter(g=>!mwCur(g)).length;const nchg=Object.keys(d.chg).length;
+ const used=new Set(d.groups.map(g=>mwCur(g)).filter(Boolean));
+ const head=d.shunt_id?`按 WiFi 分流中（「${esc(d.shunt_name||d.shunt_id)}」），其他设备默认走：<b>${esc(d.default_node==="_direct"?"直连":((d.nodes.find(n=>n.id===d.default_node)||{}).remarks||d.default_node||"—"))}</b>`
+  :`当前节点「<b>${esc(d.current_name||"未选择")}</b>」不是分流节点。第一步创建 WiFi 时会自动新建「分流总节点」，<b>其他设备照旧走「${esc(d.current_name||"直连")}」</b>。`;
  let h=`<p class="small muted" style="margin-top:0">${head}</p>`;
- if(d.groups.length){
-  h+=`${unassigned?`<div class="mwwarn">⚠ 有 ${unassigned} 个 WiFi 没分配节点，连上去的设备会<b>走直连（客户本地 IP）</b>，请在下面选好节点后保存。</div>`:""}
-  <div style="display:flex;gap:8px;align-items:center;margin:8px 0"><b>已有 ${d.groups.length} 个</b>
-   <button class="sm" style="margin-left:auto" onclick="mwTestAll(this)">全部测速</button>
-   <button class="sm danger" onclick="mwDel(this)">删除勾选</button><button class="sm pri" id="mwSave" onclick="mwSave(this)" ${Object.keys(d.chg).length?"":"disabled"}>保存节点分配${Object.keys(d.chg).length?"（"+Object.keys(d.chg).length+"）":""}</button></div>
-  <div class="mwtbl"><table><thead><tr><th class="ck"></th><th>WiFi</th><th class="hide-m">网段</th><th>出口节点</th><th>延迟</th></tr></thead><tbody>`+
-  d.groups.map(g=>{const cur=d.chg[g.name]!==undefined?d.chg[g.name]:(g.node||g.special||"");const t=d.lat[g.name];const bad=!cur;
-   return `<tr class="${bad?"mwbad":""} ${d.chg[g.name]!==undefined?"sel":""}"><td class="ck"><input type="checkbox" ${d.sel.has(g.name)?"checked":""} onchange="this.checked?MW.sel.add('${g.name}'):MW.sel.delete('${g.name}')"></td>
-   <td>${g.ssids.length?g.ssids.map(x=>`<div class="${x.disabled?"off":""}"><b>${esc(x.ssid)}</b> <span class="muted small">${esc(x.band)}</span></div>`).join(""):'<span class="off small">（没有 WiFi）</span>'}<div class="muted small">${esc(g.name)}</div></td>
-   <td class="hide-m muted small nw">${esc(g.subnet.replace("/255.255.255.0","/24"))}</td>
-   <td><select style="max-width:280px;width:100%" onchange="MW.chg['${g.name}']=this.value;renderMW()">${mwOpts(cur)}</select></td>
-   <td class="nw" id="mwl-${g.name}">${t===undefined?'<span class="off">—</span>':t==="…"?"测速中…":t.ok?`<span class="ok">${t.ms}ms</span>`:t.ok===null?'<span class="off">—</span>':'<span class="bad">不通</span>'}</td></tr>`}).join("")+`</tbody></table></div>`}
- else h+=`<div class="empty" style="padding:22px">这台还没有多 WiFi。在下面一键创建。</div>`;
- h+=`<div class="pwset" style="margin-top:16px;padding:6px 16px 14px"><div class="pwrow" style="border:0"><b style="font-family:var(--serif);font-size:16px;color:var(--pri-d)">一键创建</b>
-  <span class="muted small">每条节点建一个 WiFi，每个 WiFi 一个独立网段，连上去就走对应节点的 IP</span></div>
+ // ① 创建 WiFi
+ h+=`<div class="step"><div class="sth"><span class="stn">1</span><b>创建 WiFi</b><span class="muted small">只建 WiFi 和独立网段，节点在第 3 步再分配</span></div>
   <div class="form" style="grid-template-columns:120px 1fr">
-  <label>节点（新的）</label><div><textarea id="mwLinks" rows="4" style="width:100%" placeholder="一行一条，每条建一个 WiFi：&#10;hy2://… / vless://… / socks://… / 地址:端口:用户名:密码" oninput="mwPrev()"></textarea></div>
-  <label>或用已有节点</label><div class="mwnodes">${d.nodes.length?d.nodes.map(n=>{const used=d.groups.filter(g=>(d.chg[g.name]??g.node)===n.id).map(g=>g.name);
-    return `<label class="mwn"><input type="checkbox" class="mwnc" value="${esc(n.id)}" onchange="mwPrev()"> ${esc(n.remarks)}${used.length?` <span class="muted small">（已给 ${used.join("、")}）</span>`:""}</label>`}).join(""):'<span class="muted small">没有节点</span>'}</div>
+  <label>每个频段建几个</label><div class="bandin">${d.radios.map(r=>`<label class="bnd"><span><b>${esc(r.band||r.id)}</b> <span class="muted small">已有 ${r.count} 个</span></span>
+   <input type="number" min="0" max="${Math.max(0,16-r.count)}" value="0" class="mwBand" data-band="${esc(r.band)}" oninput="mwPrev()" style="width:90px"></label>`).join("")}
+   <span class="muted small">单个频段一般最多 16 个 WiFi</span></div>
   <label>WiFi 名前缀</label><input id="mwPre" value="${esc(d.prefix)}" oninput="mwPrev()">
   <label>起始编号</label><input id="mwStart" type="number" min="1" max="254" value="${nextN}" style="width:120px" oninput="mwPrev()">
-  <label>频段</label><select id="mwBand" onchange="mwPrev()"><option value="auto">自动（先 5G，满 16 个再用 2.4G）</option>${d.radios.map(r=>`<option value="${esc(r.band)}">${esc(r.band||r.id)}（已有 ${r.count} 个）</option>`).join("")}</select>
-  <label>WiFi 密码</label><input id="mwPw" type="text" placeholder="${d.has_password?"留空 = 沿用现有多 WiFi 的密码":"必填，8 位以上"}" autocomplete="off">
-  <label></label><div><div id="mwPrev" class="small muted" style="margin-bottom:10px"></div><button class="pri" id="mwGo" onclick="mwCreate(this)">一键创建</button></div></div></div>`;
+  <label>WiFi 密码</label><input id="mwPw" type="text" autocomplete="off" placeholder="${d.has_password?"留空 = 沿用现有多 WiFi 的密码":"必填，8 位以上"}">
+  <label></label><div><div id="mwPrev" class="small muted" style="margin-bottom:8px"></div><button class="pri" onclick="mwCreate(this)">创建 WiFi</button></div></div></div>`;
+ // ② 导入节点
+ h+=`<div class="step"><div class="sth"><span class="stn">2</span><b>导入节点</b><span class="muted small">这台现在有 ${d.nodes.length} 个节点</span></div>
+  <textarea id="mwLinks" rows="4" style="width:100%" placeholder="一行一条：hy2://… / vless://… / socks://… / 地址:端口:用户名:密码"></textarea>
+  <div style="display:flex;align-items:center;gap:8px;margin-top:8px"><span class="muted small">导入后会出现在第 3 步的节点列表里，并自动勾选</span>
+  <button class="pri" style="margin-left:auto" onclick="mwImport(this)">导入节点</button></div></div>`;
+ // ③ 匹配节点
+ h+=`<div class="step"><div class="sth"><span class="stn">3</span><b>匹配节点到 WiFi</b>${d.groups.length?`<span class="muted small">共 ${d.groups.length} 个 WiFi${unassigned?`，<span class="bad">${unassigned} 个未分配（走「其他设备默认」出口）</span>`:""}</span>`:""}</div>`;
+ if(!d.groups.length)h+=`<div class="muted" style="padding:14px 4px">还没有多 WiFi，先在第 1 步创建。</div>`;
+ else{
+  h+=`<details class="auto" ${unassigned?"open":""}><summary>按顺序自动匹配</summary>
+   <div class="muted small" style="margin:6px 0">勾选要用的节点（默认勾选还没被任何 WiFi 用的），按列表顺序依次填到 WiFi 上：</div>
+   <div class="mwnodes">${d.nodes.map(n=>`<label class="mwn"><input type="checkbox" class="mwnc" value="${esc(n.id)}" ${(d.fresh&&d.fresh.includes(n.id))||(!d.fresh&&!used.has(n.id))?"checked":""}> ${esc(n.remarks)}${used.has(n.id)?` <span class="muted small">（已在用）</span>`:""}</label>`).join("")||'<span class="muted small">没有节点，先在第 2 步导入</span>'}</div>
+   <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px"><label><input type="checkbox" id="mwAll"> 覆盖全部 WiFi（不勾 = 只填未分配的）</label>
+   <button class="sm" style="margin-left:auto" onclick="mwAuto()">填进下面的表格</button></div></details>
+  <div style="display:flex;gap:8px;align-items:center;margin:10px 0 8px"><button class="sm" onclick="mwTestAll(this)">全部测速</button>
+   <button class="sm danger" onclick="mwDel(this)">删除勾选的 WiFi</button>
+   ${nchg?`<button class="sm" onclick="MW.chg={};renderMW()">撤销改动</button>`:""}
+   <button class="sm pri" style="margin-left:auto" onclick="mwSave(this)" ${nchg?"":"disabled"}>保存匹配${nchg?"（"+nchg+" 处改动）":""}</button></div>
+  <div class="mwtbl"><table><thead><tr><th class="ck"></th><th>WiFi</th><th class="hide-m">网段</th><th>出口节点</th><th>延迟</th></tr></thead><tbody>`+
+  d.groups.map(g=>{const cur=mwCur(g);const t=d.lat[g.name];
+   return `<tr class="${cur?"":"mwbad"} ${d.chg[g.name]!==undefined?"sel":""}"><td class="ck"><input type="checkbox" ${d.sel.has(g.name)?"checked":""} onchange="this.checked?MW.sel.add('${g.name}'):MW.sel.delete('${g.name}')"></td>
+   <td>${g.ssids.length?g.ssids.map(x=>`<div class="${x.disabled?"off":""}"><b>${esc(x.ssid)}</b> <span class="muted small">${esc(x.band)}</span></div>`).join(""):'<span class="off small">（没有 WiFi）</span>'}<div class="muted small">${esc(g.name)}</div></td>
+   <td class="hide-m muted small nw">${esc(g.subnet.replace("/255.255.255.0","/24"))}</td>
+   <td><select style="max-width:300px;width:100%" onchange="MW.chg['${g.name}']=this.value;renderMW()">${mwOpts(cur)}</select></td>
+   <td class="nw">${t===undefined?'<span class="off">—</span>':t==="…"?"测速中…":t.ok?`<span class="ok">${t.ms}ms</span>`:t.ok===null?'<span class="off">—</span>':'<span class="bad">不通</span>'}</td></tr>`}).join("")+`</tbody></table></div>`}
+ h+=`</div>`;
  $("mb").innerHTML=h;mwPrev()}
-function mwSel(){const links=$("mwLinks")?$("mwLinks").value.split("\n").map(x=>x.trim()).filter(Boolean):[];
- const nodes=[...document.querySelectorAll(".mwnc:checked")].map(c=>c.value);return {links,nodes}}
-function mwPrev(){const e=$("mwPrev");if(!e)return;const {links,nodes}=mwSel();const n=links.length+nodes.length;
- if(!n){e.textContent="粘贴节点或勾选已有节点后，这里会显示要创建的 WiFi";return}
- const pre=$("mwPre").value,st=+$("mwStart").value||1;const names=[];for(let i=0;i<Math.min(n,4);i++)names.push(pre+(st+i));
- e.innerHTML=`将创建 <b>${n}</b> 个 WiFi：${esc(names.join("、"))}${n>4?" …":""}，网段 10.0.${st}.x 起`}
-async function mwCreate(btn){const d=MW,{links,nodes}=mwSel();if(!links.length&&!nodes.length)return toast("先粘贴节点或勾选已有节点");
+function mwPrev(){const e=$("mwPrev");if(!e)return;const bands=[...document.querySelectorAll(".mwBand")].map(i=>[i.dataset.band,+i.value||0]).filter(x=>x[1]>0);
+ const n=bands.reduce((a,b)=>a+b[1],0);if(!n){e.textContent="填好每个频段要建几个，这里会显示 WiFi 名";return}
+ const pre=$("mwPre").value,st=+$("mwStart").value||1;
+ e.innerHTML=`将创建 <b>${n}</b> 个：`+bands.map(([b,k],j)=>{const s0=st+bands.slice(0,j).reduce((a,x)=>a+x[1],0);return `${esc(b)} ${k} 个（${esc(pre+s0)}${k>1?" ~ "+esc(pre+(s0+k-1)):""}）`}).join("，")+`，网段从 10.0.${st}.x 起`}
+async function mwCreate(btn){const d=MW;const bands={};document.querySelectorAll(".mwBand").forEach(i=>{const v=+i.value||0;if(v>0)bands[i.dataset.band]=(bands[i.dataset.band]||0)+v});
+ const n=Object.values(bands).reduce((a,b)=>a+b,0);if(!n)return toast("先填每个频段要建几个");
  const pw=$("mwPw").value;if(!pw&&!d.has_password)return toast("请填 WiFi 密码");if(pw&&pw.length<8)return toast("WiFi 密码至少 8 位");
- const n=links.length+nodes.length;
- if(!await ask(`在「${R(d.id).name}」上一键创建 ${n} 个 WiFi？\n每个 WiFi 单独一个网段，各走一条节点。\n完成后无线和 PassWall 会重启，客户会断网十几秒。`))return;
+ if(!await ask(`在「${R(d.id).name}」上创建 ${n} 个 WiFi？\n`+Object.entries(bands).map(([b,k])=>`${b}：${k} 个`).join("\n")+`\n\n每个 WiFi 一个独立网段，节点稍后在第 3 步分配（分配前走「其他设备默认」出口）。\n完成后无线会重启，客户断网十几秒。`))return;
  btn.disabled=true;btn.textContent="创建中，约 30~60 秒…";
- try{const r=await api("/api/mw/add",{id:d.id,links:links.join("\n"),nodes,prefix:$("mwPre").value,start:+$("mwStart").value||1,band:$("mwBand").value,password:pw});
-  toast(`已创建 ${r.made.length} 个 WiFi：`+r.made.map(m=>m.ssid).join("、")+(r.shunt_created?"（已自动新建分流总节点）":""),7000);openMW(d.id);load()}
- catch(e){toast(e.message,8000);btn.disabled=false;btn.textContent="一键创建"}}
+ try{const r=await api("/api/mw/create",{id:d.id,bands,prefix:$("mwPre").value,start:+$("mwStart").value||1,password:pw});
+  toast(`已创建 ${r.made.length} 个 WiFi`+(r.shunt_created?"（已自动新建分流总节点）":"")+"，下一步导入节点并匹配",7000);await mwReload();load()}
+ catch(e){toast(e.message,8000);btn.disabled=false;btn.textContent="创建 WiFi"}}
+async function mwReload(fresh){const d=MW;const keep={chg:d.chg,lat:d.lat,sel:d.sel};
+ try{const x=await api("/api/mw",{id:d.id});MW={id:d.id,...x,...keep,fresh:fresh||d.fresh};renderMW()}catch(e){toast(e.message)}}
+async function mwImport(btn){const d=MW;const link=$("mwLinks").value.trim();if(!link)return toast("先粘贴节点");
+ btn.disabled=true;btn.textContent="导入中…";const before=new Set(d.nodes.map(n=>n.id));
+ try{const r=await api("/api/add_link",{id:d.id,link,switch:false});toast(`已导入 ${r.added.length} 个节点`,5000);
+  await mwReload(r.added.map(n=>n.id).filter(id=>!before.has(id)))}
+ catch(e){toast(e.message,8000);btn.disabled=false;btn.textContent="导入节点"}}
+function mwAuto(){const d=MW;const nodes=[...document.querySelectorAll(".mwnc:checked")].map(c=>c.value);if(!nodes.length)return toast("先勾选要用的节点");
+ const all=$("mwAll").checked;const targets=d.groups.filter(g=>all||!mwCur(g));if(!targets.length)return toast("没有未分配的 WiFi；要重新分配请勾「覆盖全部 WiFi」");
+ const k=Math.min(nodes.length,targets.length);for(let i=0;i<k;i++)d.chg[targets[i].name]=nodes[i];
+ renderMW();toast(`已填好 ${k} 个 WiFi`+(nodes.length<targets.length?`，还有 ${targets.length-k} 个没有节点可分`:"")+(nodes.length>targets.length?`，多出 ${nodes.length-k} 个节点没用上`:"")+"。确认无误后点「保存匹配」",7000)}
 async function mwSave(btn){const d=MW;const m=d.chg;if(!Object.keys(m).length)return;
- const nm=id=>id==="_direct"?"直连":((d.nodes.find(n=>n.id===id)||{}).remarks||id);
+ const nm=id=>!id?"（未分配）":id==="_direct"?"直连":((d.nodes.find(n=>n.id===id)||{}).remarks||id);
  if(!await ask("修改这些 WiFi 的出口节点？\n"+Object.entries(m).map(([k,v])=>`${k} → ${nm(v)}`).join("\n")+"\n\nPassWall 会重启，客户断网十几秒。"))return;
  btn.disabled=true;btn.textContent="保存中…";
- try{await api("/api/mw/set",{id:d.id,mapping:m});toast("已保存，PassWall 已重启",5000);openMW(d.id)}catch(e){toast(e.message,7000);btn.disabled=false;btn.textContent="保存节点分配"}}
+ try{await api("/api/mw/set",{id:d.id,mapping:m});toast("已保存，PassWall 已重启",5000);MW.chg={};await mwReload()}catch(e){toast(e.message,7000);btn.disabled=false;btn.textContent="保存匹配"}}
 async function mwDel(btn){const d=MW;const names=[...d.sel];if(!names.length)return toast("先勾选要删除的 WiFi");
  if(!await ask(`删除这 ${names.length} 个 WiFi？\n${names.join("、")}\n会同时删掉对应的网段、DHCP 和分流规则（节点本身保留）。`))return;
  btn.disabled=true;btn.textContent="删除中…";
- try{await api("/api/mw/del",{id:d.id,names});toast(`已删除 ${names.length} 个`,5000);openMW(d.id);load()}catch(e){toast(e.message,7000);btn.disabled=false;btn.textContent="删除勾选"}}
+ try{await api("/api/mw/del",{id:d.id,names});toast(`已删除 ${names.length} 个`,5000);MW.sel=new Set();await mwReload();load()}catch(e){toast(e.message,7000);btn.disabled=false;btn.textContent="删除勾选"}}
 async function mwTestAll(btn){const d=MW;btn.disabled=true;const id=d.id;
  for(const g of d.groups){if(!MW||MW.id!==id)break;const nid=d.chg[g.name]??g.node;if(!nid||nid.startsWith("_"))continue;
   d.lat[g.name]="…";renderMW();try{d.lat[g.name]=(await api("/api/test_node",{id,node:nid})).t}catch(e){d.lat[g.name]={ok:false}}renderMW()}
