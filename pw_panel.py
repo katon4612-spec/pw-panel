@@ -758,6 +758,21 @@ class Router:
             raise
         return r.get("code", 0), (r.get("stdout") or "") + (r.get("stderr") or "")
 
+    def exit_ip(self):
+        """盒子当前出口 IP（经 PassWall 后实际对外的 IP）+ 国家/运营商。"""
+        try:
+            _, out = self.sh("curl -s -m 8 'http://ip-api.com/json?fields=status,country,countryCode,regionName,city,isp,org,query&lang=zh-CN'"
+                             " || wget -qO- -T 8 'http://ip-api.com/json?fields=status,country,countryCode,regionName,city,isp,org,query&lang=zh-CN'",
+                             timeout=20)
+            m = re.search(r"\{.*\}", out, re.S)
+            j = json.loads(m.group(0)) if m else {}
+        except (Err, ValueError, *NETERR):
+            return None
+        if j.get("status") != "success" or not j.get("query"):
+            return None
+        return {"ip": j["query"], "cc": j.get("countryCode", ""), "country": j.get("country", ""),
+                "region": j.get("regionName", ""), "city": j.get("city", ""), "isp": j.get("isp") or j.get("org") or ""}
+
     def box_diag(self):
         d = {"board": "", "firmware": "", "versions": {}}
         try:
@@ -1324,6 +1339,8 @@ def check_router(r):
         s["google"] = c.connect_test(CFG.get("test_url") or DEFAULT_CONFIG["test_url"], "google")
         s["baidu"] = c.connect_test(DOMESTIC_URL, "baidu")
         g, b = s["google"]["ok"], s["baidu"]["ok"]
+        if g or b:
+            s["exit"] = c.exit_ip()
         if g:
             s.update(level="ok", msg="")
         elif b is False:
@@ -2450,6 +2467,8 @@ details.auto{border:1px dashed var(--line2);border-radius:10px;padding:8px 12px;
 .mwnodes{max-height:160px;overflow:auto;border:1px solid var(--line2);border-radius:9px;padding:6px 10px;background:#fff}
 .mwn{display:flex;gap:6px;align-items:center;padding:3px 0;font-size:13px}.cur td:first-child{box-shadow:inset 3px 0 0 var(--pri)}
 .empty{padding:56px;text-align:center;color:var(--muted);background:var(--card);border:1px dashed var(--line2);border-radius:var(--r);font-size:15px}
+.cc{display:inline-block;min-width:22px;padding:0 4px;border-radius:4px;background:#E8F3EC;color:#3B8A5A;font-size:11px;font-weight:700;text-align:center;line-height:17px}.cc-bad{background:#FBE9E7;color:var(--bad)}.cc-off{background:#EEE;color:var(--muted)}
+.mono{font-family:ui-monospace,Consolas,monospace;font-size:13px}.xisp{max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wf{max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.5}.wf.off{text-decoration:line-through}
 .pwset{border:1px solid var(--line);border-radius:12px;padding:4px 14px;background:var(--soft)}
 .pwrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 0;border-bottom:1px solid var(--line)}.pwrow:last-child{border-bottom:0}
@@ -2531,6 +2550,10 @@ function wifiCell(w){if(w==null)return'<span class="off">—</span>';if(!w.lengt
  const g={};w.forEach(x=>{const k=x.ssid+"\u0000"+(x.disabled?1:0);(g[k]=g[k]||{ssid:x.ssid,dis:x.disabled,b:[]}).b.push(x.band)});
  return '<div class="wfl">'+Object.values(g).sort((a,b)=>a.dis-b.dis).map(x=>{const b=[...new Set(x.b.filter(Boolean))].join("/");
   return `<div class="wf ${x.dis?"off":""}" title="${esc(x.ssid)}">${esc(x.ssid)}${b?` <span class="muted small">${b}</span>`:""}${x.dis?' <span class="small">已关</span>':""}</div>`}).join("")+"</div>"}
+function exitCell(s){const e=s.exit;if(!e)return'<span class="off">—</span>';
+ const cn=e.cc==="CN",shunt=/分流/.test(s.node_name||"");
+ const tip=[e.country,e.region,e.city].filter(Boolean).join(" ")+(e.isp?" · "+e.isp:"")+(cn?(shunt?"\n分流盒子：盒子本身走直连，各 WiFi 的出口请在「WiFi」里体检":"\n出口是中国 IP：没走代理，客户用不了外网应用"):"");
+ return `<div class="xip" title="${esc(tip)}"><div class="nw"><span class="cc ${cn?(shunt?"cc-off":"cc-bad"):""}">${esc(e.cc||"?")}</span> <b class="mono">${esc(e.ip)}</b></div><div class="muted small xisp">${esc(e.country)}${e.isp?" · "+esc(e.isp):""}</div></div>`}
 function lvl(r){const l=r.status&&r.status.level;return LV[l]?l:"none"}
 async function load(){try{S=await api("/api/state");render()}catch(e){}}
 function expInfo(r){const s=r.status||{};const d=r.expire||(s.expire_auto&&s.expire_auto.date);if(!d)return null;
@@ -2556,14 +2579,14 @@ function render(){
  [...SEL].forEach(id=>{if(!S.routers.some(r=>r.id===id))SEL.delete(id)});
  if(!S.routers.length){$("list").innerHTML='<div class="empty">还没有盒子。先点「设置」填 frps 面板账号和后台默认密码，再点「从 frps 导入」。</div>';renderBatch();return}
  const allOn=rs.length&&rs.every(r=>SEL.has(r.id));
- $("list").innerHTML=`<table class="main"><thead><tr><th class="ck"><input type="checkbox" ${allOn?"checked":""} onclick="selAll(this.checked)" title="全选当前列表"></th><th>状态</th><th>盒子</th><th>WiFi</th><th class="hide-m">端口</th><th class="hide-m">frp</th><th>当前节点</th><th>外网</th><th class="hide-m">国内</th><th class="hide-m">检测</th><th>操作</th></tr></thead><tbody>`+
+ $("list").innerHTML=`<table class="main"><thead><tr><th class="ck"><input type="checkbox" ${allOn?"checked":""} onclick="selAll(this.checked)" title="全选当前列表"></th><th>状态</th><th>盒子</th><th>WiFi</th><th>出口 IP</th><th class="hide-m">端口</th><th class="hide-m">frp</th><th>当前节点</th><th>外网</th><th class="hide-m">国内</th><th class="hide-m">检测</th><th>操作</th></tr></thead><tbody>`+
  rs.map(r=>{const s=r.status||{},l=lvl(r),[lt,lc]=LV[l];
   return `<tr class="${SEL.has(r.id)?"sel":""}"><td class="ck"><input type="checkbox" ${SEL.has(r.id)?"checked":""} onclick="selOne('${r.id}',this.checked)"></td>
   <td class="c-st">${r.restarting?'<span class="pill p-warn"><i></i>重启中</span>':`<span class="pill p-${lc}"><i></i>${lt}</span>`}</td>
   <td class="c-name"><b>${esc(r.name)}</b>${r.new?' <span class="tag" style="background:#E8F3EC;color:#3B8A5A" title="frps 自动加入的新盒子，点「编辑」改个名字后标记消失">新</span>':""}${r.auto_switch?' <span class="tag" title="已开启自动切换节点">自动</span>':""}${expBadge(r)}${r.note?` <span class="muted small">${esc(r.note)}</span>`:""}
   ${r.restarting?`<div class="small warn">⟳ ${esc(r.restarting.label)}：PassWall 重启中（${Math.floor(r.restarting.elapsed/60)}分${r.restarting.elapsed%60}秒 / ${eta(r.restarting.eta)}）</div>`:r.auto_running?'<div class="small warn">⟳ 正在自动切换节点…</div>':(s.msg?`<div class="small ${lc}">${esc(s.msg)}</div>`:"")}
   ${r.auto_log&&Date.now()/1000-r.auto_log.time<86400?`<div class="small ${r.auto_log.fixed?"ok":"bad"}">⟳ ${ago(r.auto_log.time)}：${esc(r.auto_log.text)}</div>`:""}</td>
-  <td data-l="WiFi">${wifiCell(s.wifi)}</td><td class="hide-m" data-l="端口">${esc(r.port)}</td><td class="hide-m nw" data-l="frp">${s.frp===true?'<span class="ok">在线</span>':s.frp===false?'<span class="bad">离线</span>':'<span class="off">—</span>'}</td>
+  <td data-l="WiFi">${wifiCell(s.wifi)}</td><td data-l="出口IP">${exitCell(s)}</td><td class="hide-m" data-l="端口">${esc(r.port)}</td><td class="hide-m nw" data-l="frp">${s.frp===true?'<span class="ok">在线</span>':s.frp===false?'<span class="bad">离线</span>':'<span class="off">—</span>'}</td>
   <td data-l="节点">${esc(s.node_name||"—")}${s.node_count?` <span class="muted small nw">共${s.node_count}个</span>`:""}</td>
   <td data-l="外网">${net(s.google)}</td><td class="hide-m" data-l="国内">${net(s.baidu)}</td><td class="hide-m muted small nw" data-l="检测">${ago(s.time)}</td>
   <td class="c-ops"><div class="ops"><button class="sm" onclick="checkOne('${r.id}',this)">检测</button><button class="sm" onclick="openNodes('${r.id}')">节点</button><button class="sm" onclick="openWifi('${r.id}')">WiFi</button>
