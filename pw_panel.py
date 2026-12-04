@@ -758,6 +758,108 @@ class Router:
             raise
         return r.get("code", 0), (r.get("stdout") or "") + (r.get("stderr") or "")
 
+    LIVE_SH = r"""echo "#UP $(cut -d. -f1 /proc/uptime)"
+for i in $(ls /sys/class/net); do
+  s=$(iwinfo "$i" info 2>/dev/null | sed -n '1s/.*ESSID: "\(.*\)"$/\1/p')
+  [ -n "$s" ] && [ "$s" != "unknown" ] && echo "#IF $i $(iw dev "$i" station dump 2>/dev/null | grep -c '^Station') $s"
+done
+echo "#FW"; nft list chain inet fw4 input 2>/dev/null | grep 'jump input_lan'
+echo "#RC $(grep -c 'fw4 reload' /etc/rc.local 2>/dev/null)"
+echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
+
+    def live(self):
+        """一次读完：开机时长、每个 WiFi 在线设备数、防火墙有没有漏掉 WiFi、各 WiFi 独立节点进程。
+        盒子不允许执行命令时返回 None。"""
+        try:
+            _, out = self.sh(self.LIVE_SH, timeout=25)
+        except (Err, *NETERR):
+            return None
+        d = {"uptime": None, "clients": {}, "ifaces": {}, "fw_missing": [], "fw_known": False,
+             "rc_fix": False, "procs": []}
+        sect = None
+        fw = ""
+        for line in out.splitlines():
+            if line.startswith("#UP "):
+                v = line[4:].strip()
+                d["uptime"] = int(v) if v.isdigit() else None
+            elif line.startswith("#IF "):
+                parts = line[4:].split(" ", 2)
+                if len(parts) == 3 and parts[1].isdigit():
+                    d["ifaces"][parts[0]] = parts[2]
+                    d["clients"][parts[2]] = d["clients"].get(parts[2], 0) + int(parts[1])
+            elif line == "#FW":
+                sect = "fw"
+            elif line.startswith("#RC "):
+                sect = None
+                d["rc_fix"] = line[4:].strip() not in ("", "0")
+            elif line == "#PROC":
+                sect = "proc"
+            elif sect == "fw":
+                fw += line
+            elif sect == "proc" and line.strip():
+                d["procs"].append(line.strip())
+        if fw:
+            d["fw_known"] = True
+            try:
+                devs = self._lan_wifi_devs()
+            except (Err, *NETERR):
+                devs = {}
+            d["fw_missing"] = sorted({net for dev, net in devs.items() if f'"{dev}"' not in fw})
+        return d
+
+    def _lan_wifi_devs(self):
+        """lan 区域里、由 WiFi 直接承载的接口：{设备名: 接口名}（比如 phy0-ap1: TK_1）"""
+        fwc = self._uci("firewall")
+        zone = next((v for v in fwc.values() if v.get(".type") == "zone" and v.get("name") == "lan"), None)
+        if not zone:
+            return {}
+        nets = zone.get("network") or []
+        nets = nets.split() if isinstance(nets, str) else nets
+        wl = self._uci("wireless")
+        wnets = {x.get("network") for x in wl.values() if x.get(".type") == "wifi-iface" and x.get("disabled") != "1"}
+        dump = self.ubus("network.interface", "dump", {}).get("interface") or []
+        out = {}
+        for it in dump:
+            name = it.get("interface")
+            dev = it.get("l3_device") or it.get("device")
+            if name in nets and name in wnets and it.get("up") and dev and not dev.startswith("br-"):
+                out[dev] = name
+        return out
+
+    def fw_fix(self):
+        """重新加载防火墙（不断网），并在开机脚本里加「开机 60 秒后再加载一次」，以后重启自动好"""
+        _, out = self.sh("fw4 reload >/dev/null 2>&1 && echo FW_OK; "
+                         "if ! grep -q 'fw4 reload' /etc/rc.local 2>/dev/null; then "
+                         "[ -f /etc/rc.local.bak_pw ] || cp -p /etc/rc.local /etc/rc.local.bak_pw 2>/dev/null; "
+                         "grep -q '^exit 0' /etc/rc.local && sed -i 's#^exit 0#(sleep 60; fw4 reload >/dev/null 2>\\&1) \\&\\nexit 0#' /etc/rc.local "
+                         "|| echo '(sleep 60; fw4 reload >/dev/null 2>&1) &' >> /etc/rc.local; "
+                         "sh -n /etc/rc.local && echo RC_OK || { cp -p /etc/rc.local.bak_pw /etc/rc.local; echo RC_FAIL; }; fi", timeout=40)
+        if "FW_OK" not in out:
+            raise Err("重新加载防火墙失败：" + out[-200:])
+        return "RC_OK" in out
+
+    def proc_restart(self, rules):
+        """单独重启某几个 WiFi 的独立节点进程（不重启 PassWall、不影响其他 WiFi）。
+        返回 (已重启的规则名, 没有独立进程的规则名)。"""
+        rules = [x for x in rules if re.match(r"^[A-Za-z0-9_]+$", x or "")]
+        if not rules:
+            return [], []
+        cmd = ""
+        for rule in rules:
+            cmd += (f'R={rule}; f=$(ls /tmp/etc/passwall/TCP*_${{R}}_*.json 2>/dev/null | head -1); '
+                    'if [ -n "$f" ]; then p=$(pgrep -f "$f" | head -1); '
+                    'c=$( [ -n "$p" ] && tr "\\0" " " < /proc/$p/cmdline ); '
+                    '[ -z "$c" ] && c="/tmp/etc/passwall/bin/sing-box run -c $f"; '
+                    'for q in $(pgrep -f "$f"); do kill $q; done; sleep 1; '
+                    'setsid sh -c "exec $c" </dev/null >/dev/null 2>&1 & sleep 2; '
+                    'pgrep -f "$f" >/dev/null && echo "#OK $R" || echo "#DEAD $R"; else echo "#NONE $R"; fi; ')
+        _, out = self.sh(cmd, timeout=30 + 5 * len(rules))
+        ok = re.findall(r"^#OK (\S+)", out, re.M)
+        dead = re.findall(r"^#DEAD (\S+)", out, re.M)
+        if dead:
+            raise Err("节点进程重启后没起来：" + "、".join(dead) + "。请到后台重启 PassWall")
+        return ok, re.findall(r"^#NONE (\S+)", out, re.M)
+
     def exit_ip(self):
         """盒子当前出口 IP（经 PassWall 后实际对外的 IP）+ 国家/运营商。"""
         try:
@@ -809,6 +911,7 @@ class Router:
     def mw_check(self, names=None):
         info = self.mw_info()
         diag = self.box_diag()
+        live = self.live() or {}
         groups = [g for g in info["groups"] if not names or g["name"] in names]
 
         def one(g):
@@ -843,7 +946,17 @@ class Router:
             return res
         with ThreadPoolExecutor(max_workers=3) as ex:
             results = list(ex.map(one, groups))
+        procs = live.get("procs") or []
+        byname = {g["name"]: g for g in info["groups"]}
+        for r_ in results:
+            g = byname.get(r_["name"]) or {}
+            r_["clients"] = sum((live.get("clients") or {}).get(x["ssid"], 0) for x in g.get("ssids", [])) if live else None
+            r_["proc"] = bool(g.get("rule")) and any(f"_{g['rule']}_" in f for f in procs)
         issues = []
+        if live.get("fw_missing"):
+            issues.append({"id": "fw", "level": "bad", "title": f"{len(live['fw_missing'])} 个 WiFi 没被防火墙放行（手机连上一直转圈）",
+                           "desc": "、".join(live["fw_missing"]) + "：盒子开机时防火墙比 WiFi 先启动，漏掉了这些 WiFi，手机拿不到 IP。"
+                                   "修复：重新加载防火墙（不断网），并加上开机自动修复。", "fix": True})
         uses_shunt = bool(info["shunt_id"])
         if diag["fakedns_bug"] and uses_shunt:
             issues.append({"id": "patch", "level": "bad", "title": "PassWall 有强制打开 FakeDNS 的 bug",
@@ -867,17 +980,36 @@ class Router:
         if un:
             issues.append({"id": "unassigned", "level": "warn", "title": f"{len(un)} 个 WiFi 没分配节点",
                            "desc": "、".join(un) + "：走的是「其他设备默认」出口。到下面第 3 步分配节点。", "fix": False})
-        bad = [r for r in results if r.get("error") or not r.get("ip") or r.get("tiktok") is False]
-        if bad:
-            issues.append({"id": "fail", "level": "bad", "title": f"{len(bad)} 个 WiFi 实测不通",
-                           "desc": "、".join(r["name"] for r in bad) + "：看下面表格里哪一项不通；先处理上面的问题，再给这些 WiFi 换节点。",
+        assigned = {g["name"] for g in info["groups"] if g["node"]}
+        bad = [r for r in results if (r.get("error") or not r.get("ip") or r.get("tiktok") is False) and r["name"] in assigned]
+        any_ok = any(r["name"] in assigned and r not in bad for r in results)
+        pr = [r["name"] for r in bad if r.get("proc")] if any_ok else []
+        if pr:
+            issues.append({"id": "proc", "level": "bad", "title": f"{len(pr)} 个 WiFi 不通，可以单独重启它们的节点程序",
+                           "desc": "、".join(pr) + "：其他 WiFi 正常、就它们不通，多半是这个 WiFi 专用的节点程序卡死了。"
+                                   "修复：只重启这几个节点程序，几秒就好，不影响其他 WiFi。重启后还不通就是节点本身的问题，请换节点。",
+                           "fix": True, "names": [byname[n]["rule"] for n in pr]})
+        rest = [r["name"] for r in bad if r["name"] not in pr]
+        if rest:
+            issues.append({"id": "fail", "level": "bad", "title": f"{len(rest)} 个 WiFi 实测不通",
+                           "desc": "、".join(rest) + "：看下面表格里哪一项不通；先处理上面的问题，再给这些 WiFi 换节点。",
                            "fix": False})
-        return {"diag": diag, "results": results, "issues": issues,
-                "default_node": info["default_node"], "nodes": info["nodes"], "groups": info["groups"]}
+        return {"diag": diag, "results": results, "issues": issues, "live": live,
+                "default_node": info["default_node"], "nodes": info["nodes"], "groups": info["groups"],
+                "summary": mw_summary(info, results, live, partial=bool(names))}
 
-    def mw_fix(self, fixes, default_node=None):
+    def mw_fix(self, fixes, default_node=None, proc_rules=None):
         """返回是否改了 uci（改了的话 apply 会自己重启 PassWall）"""
         done, changed = [], False
+        if "fw" in fixes:
+            rc = self.fw_fix()
+            done.append("重新加载防火墙" + ("，并加上开机自动修复" if rc else ""))
+        if "proc" in fixes:
+            ok, none = self.proc_restart(proc_rules or [])
+            if ok:
+                done.append("单独重启节点程序：" + "、".join(ok))
+            if none:
+                done.append("（" + "、".join(none) + " 没有独立的节点程序，要重启整个 PassWall）")
         if "patch" in fixes:
             f = self.XRAY_LUA
             code, out = self.sh(f"F={f}; [ -f $F.bak_fakedns ] || cp -p $F $F.bak_fakedns; "
@@ -1311,6 +1443,21 @@ def frps_map():
 
 
 # ---------------------------------------------------------------- 检测
+def mw_summary(info, results, live, partial=False):
+    """多 WiFi 体检结果的简要统计，显示在列表里"""
+    assigned = {g["name"] for g in info["groups"] if g["node"]}
+    bad = [r["name"] for r in results if r["name"] in assigned and (r.get("error") or not r.get("ip") or r.get("tiktok") is False)]
+    ok = [r["name"] for r in results if r["name"] in assigned and r["name"] not in bad]
+    return {"time": time.time(), "total": len(info["groups"]), "tested": len(results), "partial": partial,
+            "ok": len(ok), "bad": bad,
+            "unassigned": [g["name"] for g in info["groups"] if not g["node"] and g["special"] != "_direct"],
+            "fw_missing": (live or {}).get("fw_missing") or []}
+
+
+MWSUM = {}      # router_id -> 最近一次多 WiFi 体检统计
+POSTBOOT = set()  # 正在做开机后自动体检的盒子
+
+
 def check_router(r):
     s = {"time": time.time(), "level": "error", "msg": "", "app": None, "enabled": None,
          "node_id": None, "node_name": None, "node_count": 0, "google": None, "baidu": None, "wifi": None}
@@ -1341,6 +1488,29 @@ def check_router(r):
         g, b = s["google"]["ok"], s["baidu"]["ok"]
         if g or b:
             s["exit"] = c.exit_ip()
+        lv = c.live()
+        if lv:
+            s["uptime"] = lv["uptime"]
+            s["boot"] = time.time() - lv["uptime"] if lv["uptime"] is not None else None
+            s["clients"] = lv["clients"]
+            s["fw_missing"] = lv["fw_missing"]
+            s["procs"] = len(lv["procs"])
+            if lv["fw_missing"]:   # 防火墙漏了 WiFi：重新加载防火墙不断网，直接修
+                try:
+                    rc = c.fw_fix()
+                    s["fw_fixed"] = lv["fw_missing"]
+                    s["fw_missing"] = []
+                    hist(r, "fix", f"自动修复：{len(lv['fw_missing'])} 个 WiFi 没被防火墙放行（"
+                         + "、".join(lv["fw_missing"]) + "），已重新加载防火墙" + ("并加上开机自动修复" if rc else ""), ok=True)
+                except (Err, *NETERR) as e:
+                    s["msg"] = (s.get("msg") or "") + f" 有 WiFi 没被防火墙放行，自动修复失败：{e}"
+        try:
+            info = c.mw_info()
+            if info["groups"]:
+                s["mw"] = {"total": len(info["groups"]),
+                           "unassigned": [g["name"] for g in info["groups"] if not g["node"] and g["special"] != "_direct"]}
+        except (Err, *NETERR):
+            pass
         if g:
             s.update(level="ok", msg="")
         elif b is False:
@@ -1447,7 +1617,16 @@ def check_many(ids=None):
         if not s.get("expire_auto") and old.get("expire_auto"):
             s["expire_auto"] = old["expire_auto"]
         prev = old.get("level")
+        if s.get("boot") is None and old.get("boot"):
+            s["boot"] = old["boot"]
+        rebooted = (s.get("uptime") is not None and
+                    ((old.get("boot") and s.get("boot") and abs(s["boot"] - old["boot"]) > 300)
+                     or (not old.get("boot") and s["uptime"] < 900)))
+        if rebooted and old.get("boot"):
+            hist(r, "status", f"盒子重启过（{int(s['uptime'] // 60)} 分钟前开机）")
         STATUS[r["id"]] = s
+        if rebooted and s.get("mw") and s["level"] not in ("offline",):
+            post_boot(r)
         maybe_auto_switch(r, s)
         if prev and prev != s["level"]:
             hist(r, "status", f"{LEVEL_TEXT.get(prev, prev)} → {LEVEL_TEXT.get(s['level'], s['level'])}"
@@ -1461,6 +1640,42 @@ def check_many(ids=None):
         LAST_FULL["time"] = time.time()
     if alerts:
         notify("PassWall 面板提醒\n" + "\n".join(alerts))
+
+
+def post_boot(r):
+    """盒子刚重启：等开机满 2 分钟后自动做一遍多 WiFi 体检，能自动修的（防火墙、卡死的节点程序）直接修"""
+    rid = r["id"]
+    if rid in POSTBOOT:
+        return
+    POSTBOOT.add(rid)
+
+    def run():
+        try:
+            st = STATUS.get(rid) or {}
+            wait = max(0, 120 - (st.get("uptime") or 0))
+            time.sleep(wait)
+            c = Router(r).login()
+            res = c.mw_check()
+            MWSUM[rid] = res["summary"]
+            fixes = [i for i in res["issues"] if i["id"] in ("fw", "proc")]
+            if fixes:
+                done, _ = c.mw_fix([i["id"] for i in fixes],
+                                   proc_rules=next((i["names"] for i in fixes if i["id"] == "proc"), []))
+                hist(r, "fix", "开机后自动体检并修复：" + "；".join(done), ok=True)
+                time.sleep(5)
+                res = c.mw_check()
+                MWSUM[rid] = res["summary"]
+            sm = MWSUM[rid]
+            if sm["bad"]:
+                hist(r, "status", f"开机后体检：{len(sm['bad'])} 个 WiFi 不通（{'、'.join(sm['bad'])}）", ok=False)
+                notify(f"PassWall 面板提醒\n⚠️ {r['name']} 重启后有 {len(sm['bad'])} 个 WiFi 不通：{'、'.join(sm['bad'])}")
+            else:
+                hist(r, "status", f"开机后体检：{sm['ok']} 个 WiFi 都正常", ok=True)
+        except Exception:
+            traceback.print_exc()
+        finally:
+            POSTBOOT.discard(rid)
+    threading.Thread(target=run, daemon=True).start()
 
 
 AUTO_RUNNING = set()
@@ -1573,6 +1788,8 @@ def pub_router(r):
     x["restarting"] = {"elapsed": int(time.time() - rs["since"]), "eta": pw_eta(rs["nodes"]),
                        "label": rs["label"], "phase": rs["phase"]} if rs else None
     x["host_eff"] = r_host(r)
+    x["mwsum"] = MWSUM.get(r["id"])
+    x["postboot"] = r["id"] in POSTBOOT
     return x
 
 
@@ -1694,18 +1911,24 @@ def api_mw_del(b):
 
 def api_mw_check(b):
     c = client_for(b)
-    return c.mw_check(b.get("names"))
+    res = c.mw_check(b.get("names"))
+    if not b.get("names"):
+        MWSUM[b["id"]] = res["summary"]
+    return res
 
 
 def api_mw_fix(b):
     r = get_router(b["id"])
     c = client_for(b)
-    fixes = [x for x in (b.get("fixes") or []) if x in ("patch", "override", "default_exit")]
+    fixes = [x for x in (b.get("fixes") or []) if x in ("patch", "override", "default_exit", "fw", "proc")]
     if not fixes:
         raise Err("没有选择要修复的项目")
     c.load_config()
     mark = c.pw_mark()
-    done, changed = c.mw_fix(fixes, b.get("default_node"))
+    done, changed = c.mw_fix(fixes, b.get("default_node"), b.get("proc_rules"))
+    if not changed and "patch" not in fixes:   # 只修了防火墙/节点程序：不需要重启 PassWall
+        hist(r, "fix", "多WiFi 修复：" + "；".join(done), ok=True)
+        return {"done": done, "restarting": False}
     # 只修补了程序文件（没改配置）时，要手动重启一次才生效
     return {"done": done, **pw_watch(r, c, mark, "多WiFi 修复：" + "、".join(done), "fix",
                                       kick_after=25 if changed else 0)}
@@ -2467,6 +2690,8 @@ details.auto{border:1px dashed var(--line2);border-radius:10px;padding:8px 12px;
 .mwnodes{max-height:160px;overflow:auto;border:1px solid var(--line2);border-radius:9px;padding:6px 10px;background:#fff}
 .mwn{display:flex;gap:6px;align-items:center;padding:3px 0;font-size:13px}.cur td:first-child{box-shadow:inset 3px 0 0 var(--pri)}
 .empty{padding:56px;text-align:center;color:var(--muted);background:var(--card);border:1px dashed var(--line2);border-radius:var(--r);font-size:15px}
+.cl{font-size:11px;padding:0 4px;border-radius:4px;background:#E8F3EC;color:#3B8A5A}.cl0{background:#F2F2F2;color:var(--muted)}
+.mwl{cursor:pointer;margin-top:2px}.mwl:hover{text-decoration:underline}
 .cc{display:inline-block;min-width:22px;padding:0 4px;border-radius:4px;background:#E8F3EC;color:#3B8A5A;font-size:11px;font-weight:700;text-align:center;line-height:17px}.cc-bad{background:#FBE9E7;color:var(--bad)}.cc-off{background:#EEE;color:var(--muted)}
 .mono{font-family:ui-monospace,Consolas,monospace;font-size:13px}.xisp{max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wf{max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.5}.wf.off{text-decoration:line-through}
@@ -2546,10 +2771,19 @@ function openM(t,h){$("mt").textContent=t;$("mb").innerHTML=h;$("modal").hidden=
 function closeM(){$("modal").hidden=true;NODES=null;WIFI=null;MW=null}
 function ago(ts){if(!ts)return"—";const s=Math.round(Date.now()/1000-ts);return s<60?s+"秒前":s<3600?Math.round(s/60)+"分钟前":Math.round(s/3600)+"小时前"}
 function net(t){if(!t)return'<span class="off">—</span>';if(t.ok===null)return'<span class="off">未知</span>';return t.ok?`<span class="ok">${t.ms??"通"}${t.ms!=null?"ms":""}</span>`:'<span class="bad">不通</span>'}
-function wifiCell(w){if(w==null)return'<span class="off">—</span>';if(!w.length)return'<span class="off small">无 WiFi</span>';
+function wifiCell(w,cl){if(w==null)return'<span class="off">—</span>';if(!w.length)return'<span class="off small">无 WiFi</span>';
  const g={};w.forEach(x=>{const k=x.ssid+"\u0000"+(x.disabled?1:0);(g[k]=g[k]||{ssid:x.ssid,dis:x.disabled,b:[]}).b.push(x.band)});
  return '<div class="wfl">'+Object.values(g).sort((a,b)=>a.dis-b.dis).map(x=>{const b=[...new Set(x.b.filter(Boolean))].join("/");
-  return `<div class="wf ${x.dis?"off":""}" title="${esc(x.ssid)}">${esc(x.ssid)}${b?` <span class="muted small">${b}</span>`:""}${x.dis?' <span class="small">已关</span>':""}</div>`}).join("")+"</div>"}
+  const n=cl?cl[x.ssid]:undefined;
+  return `<div class="wf ${x.dis?"off":""}" title="${esc(x.ssid)}${n!=null?` · 在线 ${n} 台`:""}">${esc(x.ssid)}${b?` <span class="muted small">${b}</span>`:""}${x.dis?' <span class="small">已关</span>':n!=null?` <span class="cl ${n?"":"cl0"}">${n}台</span>`:""}</div>`}).join("")+"</div>"}
+function upBadge(s){const u=s.uptime;if(u==null||u>=1800)return"";return ` <span class="pill p-warn xs" title="盒子开机 ${Math.round(u/60)} 分钟">🔄 ${u<60?"刚重启":Math.round(u/60)+" 分钟前重启"}</span>`}
+function mwLine(r){const s=r.status||{},m=r.mwsum,l=s.mw;if(!m&&!l)return"";
+ if(r.postboot)return `<div class="small warn mwl" onclick="openMW('${r.id}')">⟳ 刚重启，正在自动体检多 WiFi…</div>`;
+ const fx=s.fw_fixed&&s.fw_fixed.length?` <span class="ok">· 已自动修复防火墙（${s.fw_fixed.length} 个 WiFi）</span>`:"";
+ if(m&&!m.partial){const un=m.unassigned.length,bd=m.bad.length;
+  return `<div class="small mwl" onclick="openMW('${r.id}')" title="点开查看多 WiFi 详情${bd?"\n不通："+esc(m.bad.join("、")):""}${un?"\n未分配："+esc(m.unassigned.join("、")):""}">📶 ${m.total} 个 WiFi：<span class="ok">${m.ok} 正常</span>${bd?` · <b class="bad">${bd} 不通</b>`:""}${un?` · <span class="warn">${un} 未分配</span>`:""} <span class="muted">（体检 ${ago(m.time)}）</span>${fx}</div>`}
+ const un=l.unassigned.length;
+ return `<div class="small mwl" onclick="openMW('${r.id}')" title="点开体检">📶 ${l.total} 个 WiFi${un?` · <span class="warn">${un} 未分配节点</span>`:""} <span class="muted">· 未体检</span>${fx}</div>`}
 function exitCell(s){const e=s.exit;if(!e)return'<span class="off">—</span>';
  const cn=e.cc==="CN",shunt=/分流/.test(s.node_name||"");
  const tip=[e.country,e.region,e.city].filter(Boolean).join(" ")+(e.isp?" · "+e.isp:"")+(cn?(shunt?"\n分流盒子：盒子本身走直连，各 WiFi 的出口请在「WiFi」里体检":"\n出口是中国 IP：没走代理，客户用不了外网应用"):"");
@@ -2583,10 +2817,11 @@ function render(){
  rs.map(r=>{const s=r.status||{},l=lvl(r),[lt,lc]=LV[l];
   return `<tr class="${SEL.has(r.id)?"sel":""}"><td class="ck"><input type="checkbox" ${SEL.has(r.id)?"checked":""} onclick="selOne('${r.id}',this.checked)"></td>
   <td class="c-st">${r.restarting?'<span class="pill p-warn"><i></i>重启中</span>':`<span class="pill p-${lc}"><i></i>${lt}</span>`}</td>
-  <td class="c-name"><b>${esc(r.name)}</b>${r.new?' <span class="tag" style="background:#E8F3EC;color:#3B8A5A" title="frps 自动加入的新盒子，点「编辑」改个名字后标记消失">新</span>':""}${r.auto_switch?' <span class="tag" title="已开启自动切换节点">自动</span>':""}${expBadge(r)}${r.note?` <span class="muted small">${esc(r.note)}</span>`:""}
+  <td class="c-name"><b>${esc(r.name)}</b>${r.new?' <span class="tag" style="background:#E8F3EC;color:#3B8A5A" title="frps 自动加入的新盒子，点「编辑」改个名字后标记消失">新</span>':""}${r.auto_switch?' <span class="tag" title="已开启自动切换节点">自动</span>':""}${expBadge(r)}${upBadge(s)}${r.note?` <span class="muted small">${esc(r.note)}</span>`:""}
   ${r.restarting?`<div class="small warn">⟳ ${esc(r.restarting.label)}：PassWall 重启中（${Math.floor(r.restarting.elapsed/60)}分${r.restarting.elapsed%60}秒 / ${eta(r.restarting.eta)}）</div>`:r.auto_running?'<div class="small warn">⟳ 正在自动切换节点…</div>':(s.msg?`<div class="small ${lc}">${esc(s.msg)}</div>`:"")}
+  ${mwLine(r)}
   ${r.auto_log&&Date.now()/1000-r.auto_log.time<86400?`<div class="small ${r.auto_log.fixed?"ok":"bad"}">⟳ ${ago(r.auto_log.time)}：${esc(r.auto_log.text)}</div>`:""}</td>
-  <td data-l="WiFi">${wifiCell(s.wifi)}</td><td data-l="出口IP">${exitCell(s)}</td><td class="hide-m" data-l="端口">${esc(r.port)}</td><td class="hide-m nw" data-l="frp">${s.frp===true?'<span class="ok">在线</span>':s.frp===false?'<span class="bad">离线</span>':'<span class="off">—</span>'}</td>
+  <td data-l="WiFi">${wifiCell(s.wifi,s.clients)}</td><td data-l="出口IP">${exitCell(s)}</td><td class="hide-m" data-l="端口">${esc(r.port)}</td><td class="hide-m nw" data-l="frp">${s.frp===true?'<span class="ok">在线</span>':s.frp===false?'<span class="bad">离线</span>':'<span class="off">—</span>'}</td>
   <td data-l="节点">${esc(s.node_name||"—")}${s.node_count?` <span class="muted small nw">共${s.node_count}个</span>`:""}</td>
   <td data-l="外网">${net(s.google)}</td><td class="hide-m" data-l="国内">${net(s.baidu)}</td><td class="hide-m muted small nw" data-l="检测">${ago(s.time)}</td>
   <td class="c-ops"><div class="ops"><button class="sm" onclick="checkOne('${r.id}',this)">检测</button><button class="sm" onclick="openNodes('${r.id}')">节点</button><button class="sm" onclick="openWifi('${r.id}')">WiFi</button>
@@ -2748,16 +2983,18 @@ function mwCheckHtml(){const d=MW,c=d.check;
  if(!c)return h+"</div>";
  const v=c.diag.versions||{};
  h+=`<div class="small muted" style="margin-bottom:8px">${esc(c.diag.board||"")} · ${esc(c.diag.firmware||"")} · PassWall ${esc(v["luci-app-passwall"]||v["luci-app-passwall2"]||"?")} · Xray ${esc(v["xray-core"]||"?")} · sing-box ${esc(v["sing-box"]||"?")}<br>
-  FakeDNS bug：${c.diag.fakedns_bug?'<b class="bad">有</b>':c.diag.fakedns_patched?'<span class="ok">已修补</span>':'<span class="ok">无</span>'} · FakeDNS：${c.diag.fakedns_active?'<b class="warn">开启</b>':c.diag.fakedns_active===false?"关闭":"?"} · 嗅探覆盖目标地址：${c.diag.override?'<span class="ok">开</span>':"关"} · 默认出口：${esc(c.default_node==="_direct"?"直连":((c.nodes.find(n=>n.id===c.default_node)||{}).remarks||c.default_node||"—"))}</div>`;
+  FakeDNS bug：${c.diag.fakedns_bug?'<b class="bad">有</b>':c.diag.fakedns_patched?'<span class="ok">已修补</span>':'<span class="ok">无</span>'} · FakeDNS：${c.diag.fakedns_active?'<b class="warn">开启</b>':c.diag.fakedns_active===false?"关闭":"?"} · 嗅探覆盖目标地址：${c.diag.override?'<span class="ok">开</span>':"关"} · 默认出口：${esc(c.default_node==="_direct"?"直连":((c.nodes.find(n=>n.id===c.default_node)||{}).remarks||c.default_node||"—"))}${c.live&&c.live.uptime!=null?` · 开机 ${c.live.uptime<3600?Math.round(c.live.uptime/60)+" 分钟":Math.round(c.live.uptime/3600)+" 小时"}`:""}</div>`;
  if(!c.issues.length)h+=`<div class="okbox">✅ 没发现问题</div>`;
- else{h+=c.issues.map(i=>`<label class="iss ${i.level}">${i.fix?`<input type="checkbox" class="fixc" value="${i.id}" ${i.level==="bad"||i.id==="override"?"checked":""}>`:'<span style="width:15px"></span>'}
+ else{h+=c.issues.map(i=>`<label class="iss ${i.level}">${i.fix?`<input type="checkbox" class="fixc" value="${i.id}" ${i.level==="bad"||i.id==="override"?"checked":""} data-names="${esc((i.names||[]).join(","))}">`:'<span style="width:15px"></span>'}
    <div><b>${esc(i.title)}</b><div class="small">${esc(i.desc)}</div>${i.need_node?`<div style="margin-top:6px">默认出口改为：<select id="fixNode" style="max-width:260px">${c.nodes.map(n=>`<option value="${esc(n.id)}">${esc(n.remarks)}</option>`).join("")}</select></div>`:""}</div></label>`).join("");
   if(c.issues.some(i=>i.fix))h+=`<div style="text-align:right;margin:8px 0 12px"><button class="pri" onclick="mwFix(this)">一键修复勾选的项目</button></div>`}
+
  const byName=Object.fromEntries(c.groups.map(g=>[g.name,g]));
- h+=`<div class="mwtbl"><table><thead><tr><th>WiFi</th><th class="hide-m">应走节点</th><th>出口 IP</th><th>DNS</th><th>TikTok</th></tr></thead><tbody>`+
+ h+=`<div class="mwtbl"><table><thead><tr><th>WiFi</th><th class="hide-m">应走节点</th><th>在线</th><th>出口 IP</th><th>DNS</th><th>TikTok</th></tr></thead><tbody>`+
  c.results.map(r=>{const g=byName[r.name]||{};const dnsBad=r.dns&&/China|中国/.test(r.dns);
   return `<tr><td><b>${esc((g.ssids&&g.ssids[0]&&g.ssids[0].ssid)||r.name)}</b><div class="muted small">${esc(r.name)}</div></td>
   <td class="hide-m small">${esc(g.node_name||(g.special==="_direct"?"直连":"（未分配）"))}</td>
+  <td class="nw">${r.clients==null?'<span class="off">—</span>':`${r.clients} 台`}</td>
   <td>${r.error?`<span class="bad small">${esc(r.error)}</span>`:r.ip?`<span class="${r.cc==="CN"?"warn":"ok"}">${esc(r.country)}</span><div class="muted small">${esc(r.ip)}</div>`:'<span class="bad">不通</span>'}</td>
   <td>${r.dns?`<span class="${dnsBad?"bad":"ok"}">${esc(r.dns)}</span>`:'<span class="off">—</span>'}</td>
   <td>${r.tiktok===true?`<span class="ok">✓ ${r.tiktok_ms??""}${r.tiktok_ms!=null?"ms":""}</span>`:r.tiktok===false?'<span class="bad">打不开</span>':'<span class="off">—</span>'}</td></tr>`}).join("")+`</tbody></table></div>`;
@@ -2765,11 +3002,15 @@ function mwCheckHtml(){const d=MW,c=d.check;
 async function mwCheck(btn){const d=MW;const names=[...d.sel];d.checking=names.length||d.groups.length;renderMW();
  try{const r=await api("/api/mw/check",{id:d.id,names});if(MW&&MW.id===d.id){MW.check=r;MW.checking=0;renderMW()}}
  catch(e){if(MW){MW.checking=0;renderMW()}toast(e.message,8000)}}
-async function mwFix(btn){const d=MW;const fixes=[...document.querySelectorAll(".fixc:checked")].map(c=>c.value);if(!fixes.length)return toast("先勾选要修复的项目");
- const node=$("fixNode")?$("fixNode").value:null;const T={patch:"修补 PassWall 的 FakeDNS bug（先备份原文件）",override:"打开「嗅探覆盖目标地址」",default_exit:"默认出口改为「"+((d.check.nodes.find(n=>n.id===node)||{}).remarks||"")+"」（主网络等也会改走这个节点）"};
- if(!await ask("在「"+R(d.id).name+"」上修复：\n· "+fixes.map(f=>T[f]).join("\n· ")+"\n\nPassWall 会重启一次（节点多的盒子约几分钟），期间客户断网。完成后建议再体检一次。"))return;
+async function mwFix(btn){const d=MW;const els=[...document.querySelectorAll(".fixc:checked")];const fixes=els.map(c=>c.value);if(!fixes.length)return toast("先勾选要修复的项目");
+ const pe=els.find(c=>c.value==="proc");const proc_rules=pe?pe.dataset.names.split(",").filter(Boolean):[];
+ const node=$("fixNode")?$("fixNode").value:null;const T={fw:"重新加载防火墙并加上开机自动修复（不断网）",proc:"单独重启这几个 WiFi 的节点程序："+proc_rules.join("、")+"（几秒，不影响其他 WiFi）",patch:"修补 PassWall 的 FakeDNS bug（先备份原文件）",override:"打开「嗅探覆盖目标地址」",default_exit:"默认出口改为「"+((d.check.nodes.find(n=>n.id===node)||{}).remarks||"")+"」（主网络等也会改走这个节点）"};
+ const heavy=fixes.some(f=>!["fw","proc"].includes(f));
+ if(!await ask("在「"+R(d.id).name+"」上修复：\n· "+fixes.map(f=>T[f]).join("\n· ")+(heavy?"\n\nPassWall 会重启一次（节点多的盒子约几分钟），期间客户断网。完成后建议再体检一次。":"\n\n不需要重启 PassWall，修完会自动再体检一次。")))return;
  btn.disabled=true;btn.textContent="修复中…";
- try{const r=await api("/api/mw/fix",{id:d.id,fixes,default_node:node});rsToast(r,"已修复："+r.done.join("、"));closeM();load()}
+ try{const r=await api("/api/mw/fix",{id:d.id,fixes,default_node:node,proc_rules});
+  if(r.restarting){rsToast(r,"已修复："+r.done.join("、"));closeM();load()}
+  else{toast("已修复："+r.done.join("、"),6000);MW.check=null;renderMW();mwCheck()}}
  catch(e){toast(e.message,8000);btn.disabled=false;btn.textContent="一键修复勾选的项目"}}
 function mwPrev(){const e=$("mwPrev");if(!e)return;const bands=[...document.querySelectorAll(".mwBand")].map(i=>[i.dataset.band,+i.value||0]).filter(x=>x[1]>0);
  const n=bands.reduce((a,b)=>a+b[1],0);if(!n){e.textContent="填好每个频段要建几个，这里会显示 WiFi 名";return}
