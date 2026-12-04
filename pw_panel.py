@@ -862,6 +862,40 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
             raise Err("节点进程重启后没起来：" + "、".join(dead) + "。请到后台重启 PassWall")
         return ok, re.findall(r"^#NONE (\S+)", out, re.M)
 
+    def wifi_probe(self, srcs):
+        """分流盒子用：同时从几个 WiFi 的网段去访问谷歌（走各自的节点），盒子自己访问百度。
+        不允许执行命令时返回 None（退回老的检测方法）"""
+        srcs = [x for x in srcs if re.match(r"^\d+\.\d+\.\d+\.\d+$", x or "")]
+        if not srcs:
+            return None
+        url = CFG.get("test_url") or DEFAULT_CONFIG["test_url"]
+        if "'" in url:
+            url = DEFAULT_CONFIG["test_url"]
+        w = "-w '%{http_code} %{time_total}'"
+        cmd = "".join(f"(echo \"G {x} $(curl -s -o /dev/null -m 8 {w} --interface {x} '{url}')\") & " for x in srcs)
+        cmd += (f"(r=$(curl -s -o /dev/null -m 8 {w} '{DOMESTIC_URL}'); case \"$r\" in 000*) sleep 1; "
+                f"r=$(curl -s -o /dev/null -m 8 {w} '{DOMESTIC_URL}');; esac; echo \"B $r\") & wait")
+        try:
+            _, out = self.sh(cmd, timeout=40)
+        except (Err, *NETERR):
+            return None
+        gs, b = [], None
+        for line in out.splitlines():
+            m = re.match(r"^([GB])(?: (\S+))? (\d{3}) ([\d.]+)", line.strip())
+            if not m:
+                continue
+            ok = m.group(3) != "000" and int(m.group(3)) < 500
+            ms = max(1, round(float(m.group(4)) * 1000)) if ok else None
+            if m.group(1) == "G":
+                gs.append((ok, ms))
+            else:
+                b = {"ok": ok, "ms": ms}
+        if not gs or b is None:
+            return None
+        okms = [ms for ok, ms in gs if ok]
+        return {"google": {"ok": bool(okms), "ms": min(okms) if okms else None, "tested": len(gs), "passed": len(okms)},
+                "baidu": b}
+
     def exit_ip(self):
         """盒子当前出口 IP（经 PassWall 后实际对外的 IP）+ 国家/运营商。"""
         try:
@@ -1515,8 +1549,22 @@ def check_router(r):
             if d:
                 s["expire_auto"] = {"date": d, "src": src}
                 break
-        s["google"] = c.connect_test(CFG.get("test_url") or DEFAULT_CONFIG["test_url"], "google")
-        s["baidu"] = c.connect_test(DOMESTIC_URL, "baidu")
+        info = None
+        if cur and cur.get("protocol") == "_shunt":
+            try:
+                info = c.mw_info()
+            except (Err, *NETERR):
+                info = None
+        probe = None
+        if info and info["groups"] and any(g_["node"] for g_ in info["groups"]):
+            # 多 WiFi 分流盒子：盒子自己走「其他设备默认」（常是直连），测它没意义；改成从几个 WiFi 实测
+            s["shunt"] = True
+            probe = c.wifi_probe([g_["src"] for g_ in info["groups"] if g_["node"]][:3])
+        if probe:
+            s["google"], s["baidu"] = probe["google"], probe["baidu"]
+        else:
+            s["google"] = c.connect_test(CFG.get("test_url") or DEFAULT_CONFIG["test_url"], "google")
+            s["baidu"] = c.connect_test(DOMESTIC_URL, "baidu")
         g, b = s["google"]["ok"], s["baidu"]["ok"]
         if g or b:
             s["exit"] = c.exit_ip()
@@ -1537,7 +1585,7 @@ def check_router(r):
                 except (Err, *NETERR) as e:
                     s["msg"] = (s.get("msg") or "") + f" 有 WiFi 没被防火墙放行，自动修复失败：{e}"
         try:
-            info = c.mw_info()
+            info = info or c.mw_info()
             if info["groups"]:
                 s["mw"] = {"total": len(info["groups"]),
                            "unassigned": [g["name"] for g in info["groups"] if not g["node"] and g["special"] != "_direct"]}
@@ -1545,6 +1593,9 @@ def check_router(r):
             pass
         if g:
             s.update(level="ok", msg="")
+            pg = s["google"]
+            if probe and pg.get("passed", 0) < pg.get("tested", 0):
+                s["msg"] = f"抽测 {pg['tested']} 个 WiFi，有 {pg['tested'] - pg['passed']} 个打不开外网，点「📶 WiFi」体检看是哪个"
         elif b is False:
             if c.ping_ip():
                 s.update(level="dns_bad", msg="能 ping 通 IP 但域名解析失败：DNS 坏了，客户会打不开网页。先试「重启PassWall」，不行再查上级路由的 DNS")
@@ -1554,6 +1605,9 @@ def check_router(r):
             s.update(level="disabled", msg="PassWall 总开关没开")
         elif g is None:
             s.update(level="error", msg="这个 PassWall 版本不支持远程连通测试，请到后台查看")
+        elif probe:
+            s.update(level="node_bad", msg=f"抽测的 {probe['google']['tested']} 个 WiFi 都打不开外网：节点可能有问题，"
+                                           "点名字下面的「📶 WiFi」体检，逐个看哪个不通")
         else:
             s.update(level="node_bad", msg="国内正常、外网不通：当前节点有问题，建议切换")
     except Err as e:
@@ -1730,8 +1784,8 @@ AUTO_COOLDOWN = 600
 
 def maybe_auto_switch(r, s):
     rid = r["id"]
-    if not r.get("auto_switch") or s.get("level") != "node_bad":
-        return
+    if not r.get("auto_switch") or s.get("level") != "node_bad" or s.get("shunt"):
+        return   # 多 WiFi 分流盒子不自动换主节点（会打乱所有 WiFi 的分配）
     if rid in AUTO_RUNNING or time.time() - AUTO_LAST.get(rid, 0) < AUTO_COOLDOWN:
         return
     AUTO_RUNNING.add(rid)
@@ -2871,9 +2925,9 @@ function render(){
   ${r.auto_log&&Date.now()/1000-r.auto_log.time<86400?`<div class="small ${r.auto_log.fixed?"ok":"bad"}">⟳ ${ago(r.auto_log.time)}：${esc(r.auto_log.text)}</div>`:""}</td>
   <td data-l="WiFi">${wifiCell(s.wifi,s.clients)}</td><td data-l="出口IP">${exitCell(s)}</td><td class="hide-m" data-l="端口">${esc(r.port)}</td><td class="hide-m nw" data-l="frp">${s.frp===true?'<span class="ok">在线</span>':s.frp===false?'<span class="bad">离线</span>':'<span class="off">—</span>'}</td>
   <td data-l="节点">${esc(s.node_name||"—")}${s.node_count?` <span class="muted small nw">共${s.node_count}个</span>`:""}</td>
-  <td data-l="外网">${net(s.google)}</td><td class="hide-m" data-l="国内">${net(s.baidu)}</td><td class="hide-m muted small nw" data-l="检测">${ago(s.time)}</td>
+  <td data-l="外网" ${s.shunt&&s.google&&s.google.tested?`title="多 WiFi 分流盒子：从 ${s.google.tested} 个 WiFi 实测，${s.google.passed} 个能打开外网"`:""}>${net(s.google)}${s.shunt&&s.google&&s.google.tested?`<div class="muted small nw">${s.google.passed}/${s.google.tested} WiFi</div>`:""}</td><td class="hide-m" data-l="国内">${net(s.baidu)}</td><td class="hide-m muted small nw" data-l="检测">${ago(s.time)}</td>
   <td class="c-ops"><div class="ops"><button class="sm" onclick="checkOne('${r.id}',this)">检测</button><button class="sm" onclick="openNodes('${r.id}')">节点</button><button class="sm" onclick="openWifi('${r.id}')">WiFi</button>
-  ${l==="node_bad"?`<button class="sm pri" onclick="autofix('${r.id}')">一键修复</button>`:""}
+  ${l==="node_bad"?(s.shunt?`<button class="sm pri" onclick="openMW('${r.id}')">WiFi 体检</button>`:`<button class="sm pri" onclick="autofix('${r.id}')">一键修复</button>`):""}
   ${l==="disabled"?`<button class="sm pri" onclick="quickEnable('${r.id}',this)">打开PassWall</button>`:""}
   ${l==="dns_bad"?`<button class="sm pri" onclick="restartPW('${r.id}',this)">重启PassWall</button>`:""}
   <a href="${esc(r.luci_url)}" target="_blank"><button class="sm">后台</button></a><button class="sm" onclick="openHist('${r.id}')">记录</button><button class="sm" onclick="editRouter('${r.id}')">编辑</button></div></td></tr>`}).join("")+"</tbody></table>";
