@@ -478,6 +478,7 @@ class Router:
         net = self._uci("network")
         wl = self._uci("wireless")
         radios = {k: self._band(v) for k, v in wl.items() if v.get(".type") == "wifi-device"}
+        rpath = {k: str(v.get("path") or "") for k, v in wl.items() if v.get(".type") == "wifi-device"}
         cur = pw.get(cfg["current"] or "", {})
         shunt_id = cfg["current"] if cur.get("protocol") == "_shunt" else None
         shunt = pw.get(shunt_id, {}) if shunt_id else {}
@@ -533,7 +534,8 @@ class Router:
                 "current": cfg["current"], "current_name": names.get(cfg["current"]),
                 "default_node": shunt.get("default_node") if shunt else None,
                 "nodes": [n for n in cfg["nodes"] if n.get("protocol") != "_shunt"],
-                "radios": [{"id": k, "band": b, "count": rcount.get(k, 0)} for k, b in sorted(radios.items())],
+                "radios": [{"id": k, "band": b, "count": rcount.get(k, 0), **radio_limit(rpath.get(k, ""))}
+                           for k, b in sorted(radios.items())],
                 "prefix": prefix or "WiFi_", "ipfx": ipfx, "has_password": has_pw, "app": cfg["app"]}
 
     def _ensure_shunt(self):
@@ -863,17 +865,29 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
     def exit_ip(self):
         """盒子当前出口 IP（经 PassWall 后实际对外的 IP）+ 国家/运营商。"""
         try:
-            _, out = self.sh("curl -s -m 8 'http://ip-api.com/json?fields=status,country,countryCode,regionName,city,isp,org,query&lang=zh-CN'"
-                             " || wget -qO- -T 8 'http://ip-api.com/json?fields=status,country,countryCode,regionName,city,isp,org,query&lang=zh-CN'",
-                             timeout=20)
-            m = re.search(r"\{.*\}", out, re.S)
-            j = json.loads(m.group(0)) if m else {}
-        except (Err, ValueError, *NETERR):
+            _, out = self.sh("curl -s -m 8 'http://ip-api.com/json?fields=status,country,countryCode,regionName,city,isp,org,query&lang=zh-CN'; "
+                             "echo; echo '#DNS'; IP=$(curl -s -L -m 10 http://edns.ip-api.com/json | grep -o '\"ip\": *\"[^\"]*\"' | head -1 | cut -d'\"' -f4); "
+                             "[ -n \"$IP\" ] && curl -s -m 8 \"http://ip-api.com/json/$IP?fields=status,country,countryCode,isp,query&lang=zh-CN\"",
+                             timeout=35)
+        except (Err, *NETERR):
             return None
+        a, _, b = out.partition("#DNS")
+
+        def js(t):
+            m = re.search(r"\{.*\}", t, re.S)
+            try:
+                return json.loads(m.group(0)) if m else {}
+            except ValueError:
+                return {}
+        j, dj = js(a), js(b)
         if j.get("status") != "success" or not j.get("query"):
             return None
-        return {"ip": j["query"], "cc": j.get("countryCode", ""), "country": j.get("country", ""),
-                "region": j.get("regionName", ""), "city": j.get("city", ""), "isp": j.get("isp") or j.get("org") or ""}
+        e = {"ip": j["query"], "cc": j.get("countryCode", ""), "country": j.get("country", ""),
+             "region": j.get("regionName", ""), "city": j.get("city", ""), "isp": j.get("isp") or j.get("org") or ""}
+        if dj.get("status") == "success":
+            e["dns"] = {"ip": dj.get("query", ""), "cc": dj.get("countryCode", ""), "country": dj.get("country", ""),
+                        "isp": dj.get("isp", "")}
+        return e
 
     def box_diag(self):
         d = {"board": "", "firmware": "", "versions": {}}
@@ -980,6 +994,13 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
         if un:
             issues.append({"id": "unassigned", "level": "warn", "title": f"{len(un)} 个 WiFi 没分配节点",
                            "desc": "、".join(un) + "：走的是「其他设备默认」出口。到下面第 3 步分配节点。", "fix": False})
+        over = [x for x in info["radios"] if x["count"] > x["limit"]]
+        if over:
+            issues.append({"id": "radio_limit", "level": "warn",
+                           "title": "WiFi 开得太多：" + "、".join(f"{x['band'] or x['id']} 有 {x['count']} 个" for x in over),
+                           "desc": f"这台盒子是{over[0]['chip']}芯片，单个频段建议最多 {over[0]['limit']} 个 WiFi，超出的可能搜不到、"
+                                   "或者连上没网。客户反馈某个 WiFi 搜不到时优先考虑这个，建议删掉几个或挪到另一个频段/另一台盒子。",
+                           "fix": False})
         assigned = {g["name"] for g in info["groups"] if g["node"]}
         bad = [r for r in results if (r.get("error") or not r.get("ip") or r.get("tiktok") is False) and r["name"] in assigned]
         any_ok = any(r["name"] in assigned and r not in bad for r in results)
@@ -1443,6 +1464,16 @@ def frps_map():
 
 
 # ---------------------------------------------------------------- 检测
+def radio_limit(path):
+    """按无线芯片给出单频段建议的 WiFi 上限（实际碰到过：高通 Redmi AX6 第 8 个 WiFi 搜不到）"""
+    p = (path or "").lower()
+    if re.search(r"(^|/)(c000000|a000000|a800000)\.wifi", p) or "ath1" in p or "qca" in p:
+        return {"chip": "高通", "limit": 7}
+    if re.search(r"18000000\.wifi|mt7|mediatek", p):
+        return {"chip": "联发科", "limit": 16}
+    return {"chip": "", "limit": 16}
+
+
 def mw_summary(info, results, live, partial=False):
     """多 WiFi 体检结果的简要统计，显示在列表里"""
     assigned = {g["name"] for g in info["groups"] if g["node"]}
@@ -1455,6 +1486,7 @@ def mw_summary(info, results, live, partial=False):
 
 
 MWSUM = {}      # router_id -> 最近一次多 WiFi 体检统计
+LAST_EXIT = {}  # router_id -> 上一次读到的出口 IP（用来发现出口变化）
 POSTBOOT = set()  # 正在做开机后自动体检的盒子
 
 
@@ -1616,6 +1648,18 @@ def check_many(ids=None):
             s["wifi"] = old["wifi"]  # 离线时保留上次读到的 WiFi 名，方便认盒子
         if not s.get("expire_auto") and old.get("expire_auto"):
             s["expire_auto"] = old["expire_auto"]
+        ne, oe = s.get("exit"), LAST_EXIT.get(r["id"])
+        if ne:
+            if oe and oe["ip"] != ne["ip"]:
+                txt = f"出口 IP 变了：{oe['ip']}（{oe.get('country', '')}）→ {ne['ip']}（{ne.get('country', '')}）"
+                hist(r, "status", txt, ok=ne["cc"] == oe["cc"])
+                s["exit_changed"] = {"time": time.time(), "from": f"{oe['ip']} {oe.get('cc', '')}", "text": txt}
+                if ne["cc"] != oe["cc"]:
+                    alerts.append(f"{'❌' if ne['cc'] == 'CN' else '⚠️'} {r['name']}：{txt}"
+                                  + ("。出口变成中国 IP，客户的外网应用会用不了" if ne["cc"] == "CN" and oe["cc"] != "CN" else ""))
+            elif old.get("exit_changed") and time.time() - old["exit_changed"]["time"] < 86400:
+                s["exit_changed"] = old["exit_changed"]
+            LAST_EXIT[r["id"]] = ne
         prev = old.get("level")
         if s.get("boot") is None and old.get("boot"):
             s["boot"] = old["boot"]
@@ -2692,7 +2736,7 @@ details.auto{border:1px dashed var(--line2);border-radius:10px;padding:8px 12px;
 .empty{padding:56px;text-align:center;color:var(--muted);background:var(--card);border:1px dashed var(--line2);border-radius:var(--r);font-size:15px}
 .cl{font-size:11px;padding:0 4px;border-radius:4px;background:#E8F3EC;color:#3B8A5A}.cl0{background:#F2F2F2;color:var(--muted)}
 .mwl{cursor:pointer;margin-top:2px}.mwl:hover{text-decoration:underline}
-.cc{display:inline-block;min-width:22px;padding:0 4px;border-radius:4px;background:#E8F3EC;color:#3B8A5A;font-size:11px;font-weight:700;text-align:center;line-height:17px}.cc-bad{background:#FBE9E7;color:var(--bad)}.cc-off{background:#EEE;color:var(--muted)}
+.cc{display:inline-block;min-width:22px;padding:0 4px;border-radius:4px;background:#E8F3EC;color:#3B8A5A;font-size:11px;font-weight:700;text-align:center;line-height:17px}.cc-bad{background:#FBE9E7;color:var(--bad)}.cc-off{background:#EEE;color:var(--muted)}.cc-warn{background:#FFF3E0;color:var(--warn)}
 .mono{font-family:ui-monospace,Consolas,monospace;font-size:13px}.xisp{max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wf{max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.5}.wf.off{text-decoration:line-through}
 .pwset{border:1px solid var(--line);border-radius:12px;padding:4px 14px;background:var(--soft)}
@@ -2784,10 +2828,14 @@ function mwLine(r){const s=r.status||{},m=r.mwsum,l=s.mw;if(!m&&!l)return"";
   return `<div class="small mwl" onclick="openMW('${r.id}')" title="点开查看多 WiFi 详情${bd?"\n不通："+esc(m.bad.join("、")):""}${un?"\n未分配："+esc(m.unassigned.join("、")):""}">📶 ${m.total} 个 WiFi：<span class="ok">${m.ok} 正常</span>${bd?` · <b class="bad">${bd} 不通</b>`:""}${un?` · <span class="warn">${un} 未分配</span>`:""} <span class="muted">（体检 ${ago(m.time)}）</span>${fx}</div>`}
  const un=l.unassigned.length;
  return `<div class="small mwl" onclick="openMW('${r.id}')" title="点开体检">📶 ${l.total} 个 WiFi${un?` · <span class="warn">${un} 未分配节点</span>`:""} <span class="muted">· 未体检</span>${fx}</div>`}
+function dnsLine(e,shunt){const d=e.dns;if(!d)return"";
+ const leak=d.cc==="CN"&&e.cc!=="CN",diff=d.cc!==e.cc;
+ const t=`DNS 服务器 ${d.ip}（${d.country}${d.isp?" · "+d.isp:""}）`+(leak?(shunt?"\n分流盒子本身的 DNS 是国内的，各 WiFi 的 DNS 请在「WiFi」里体检":"\nDNS 泄露：出口是国外，DNS 却是国内的，检测网站能看出来"):diff?"\nDNS 和出口 IP 不在同一个国家，检测网站（如 whoer）会扣分":"");
+ return `<div class="small nw" title="${esc(t)}"><span class="muted">DNS</span> <span class="cc ${leak?(shunt?"cc-off":"cc-bad"):diff?"cc-warn":""}">${esc(d.cc||"?")}</span> <span class="${leak&&!shunt?"bad":diff?"warn":"muted"}">${esc(d.country)}${leak&&!shunt?" · 泄露":diff?" · 不一致":""}</span></div>`}
 function exitCell(s){const e=s.exit;if(!e)return'<span class="off">—</span>';
  const cn=e.cc==="CN",shunt=/分流/.test(s.node_name||"");
  const tip=[e.country,e.region,e.city].filter(Boolean).join(" ")+(e.isp?" · "+e.isp:"")+(cn?(shunt?"\n分流盒子：盒子本身走直连，各 WiFi 的出口请在「WiFi」里体检":"\n出口是中国 IP：没走代理，客户用不了外网应用"):"");
- return `<div class="xip" title="${esc(tip)}"><div class="nw"><span class="cc ${cn?(shunt?"cc-off":"cc-bad"):""}">${esc(e.cc||"?")}</span> <b class="mono">${esc(e.ip)}</b></div><div class="muted small xisp">${esc(e.country)}${e.isp?" · "+esc(e.isp):""}</div></div>`}
+ return `<div class="xip" title="${esc(tip)}"><div class="nw"><span class="cc ${cn?(shunt?"cc-off":"cc-bad"):""}">${esc(e.cc||"?")}</span> <b class="mono">${esc(e.ip)}</b></div><div class="muted small xisp">${esc(e.country)}${e.isp?" · "+esc(e.isp):""}</div>${dnsLine(e,shunt)}${s.exit_changed?`<div class="small warn" title="${esc(s.exit_changed.text)}">⚠ ${ago(s.exit_changed.time)}变过：原 ${esc(s.exit_changed.from)}</div>`:""}</div>`}
 function lvl(r){const l=r.status&&r.status.level;return LV[l]?l:"none"}
 async function load(){try{S=await api("/api/state");render()}catch(e){}}
 function expInfo(r){const s=r.status||{};const d=r.expire||(s.expire_auto&&s.expire_auto.date);if(!d)return null;
@@ -2942,9 +2990,9 @@ function renderMW(){const d=MW;if(!d)return;const nextN=(d.groups.length?Math.ma
  // ① 创建 WiFi
  h+=`<div class="step"><div class="sth"><span class="stn">1</span><b>创建 WiFi</b><span class="muted small">只建 WiFi 和独立网段，节点在第 3 步再分配</span></div>
   <div class="form" style="grid-template-columns:120px 1fr">
-  <label>每个频段建几个</label><div class="bandin">${d.radios.map(r=>`<label class="bnd"><span><b>${esc(r.band||r.id)}</b> <span class="muted small">已有 ${r.count} 个</span></span>
-   <input type="number" min="0" max="${Math.max(0,16-r.count)}" value="0" class="mwBand" data-band="${esc(r.band)}" oninput="mwPrev()" style="width:90px"></label>`).join("")}
-   <span class="muted small">单个频段一般最多 16 个 WiFi</span></div>
+  <label>每个频段建几个</label><div class="bandin">${d.radios.map(r=>`<label class="bnd"><span><b>${esc(r.band||r.id)}</b> <span class="${r.count>r.limit?"bad":"muted"} small">已有 ${r.count} 个 · 建议最多 ${r.limit}</span></span>
+   <input type="number" min="0" max="${Math.max(0,16-r.count)}" value="0" class="mwBand" data-band="${esc(r.band)}" data-left="${r.limit-r.count}" oninput="mwPrev()" style="width:90px"></label>`).join("")}
+   <span class="muted small">${d.radios.some(r=>r.chip==="高通")?"高通芯片：单频段超过 7 个 WiFi，后面的可能搜不到":"单个频段一般最多 16 个 WiFi"}</span></div>
   <label>WiFi 名前缀</label><input id="mwPre" value="${esc(d.prefix)}" oninput="mwPrev()">
   <label>起始编号</label><input id="mwStart" type="number" min="1" max="254" value="${nextN}" style="width:120px" oninput="mwPrev()">
   <label>WiFi 密码</label><input id="mwPw" type="text" autocomplete="off" placeholder="${d.has_password?"留空 = 沿用现有多 WiFi 的密码":"必填，8 位以上"}">
@@ -3015,7 +3063,8 @@ async function mwFix(btn){const d=MW;const els=[...document.querySelectorAll(".f
 function mwPrev(){const e=$("mwPrev");if(!e)return;const bands=[...document.querySelectorAll(".mwBand")].map(i=>[i.dataset.band,+i.value||0]).filter(x=>x[1]>0);
  const n=bands.reduce((a,b)=>a+b[1],0);if(!n){e.textContent="填好每个频段要建几个，这里会显示 WiFi 名";return}
  const pre=$("mwPre").value,st=+$("mwStart").value||1;
- e.innerHTML=`将创建 <b>${n}</b> 个：`+bands.map(([b,k],j)=>{const s0=st+bands.slice(0,j).reduce((a,x)=>a+x[1],0);return `${esc(b)} ${k} 个（${esc(pre+s0)}${k>1?" ~ "+esc(pre+(s0+k-1)):""}）`}).join("，")+`，网段从 10.0.${st}.x 起`}
+ const ov=[...document.querySelectorAll(".mwBand")].filter(i=>(+i.value||0)>+i.dataset.left);
+ e.innerHTML=(ov.length?`<div class="bad" style="margin-bottom:4px">⚠️ ${ov.map(i=>esc(i.dataset.band)).join("、")} 超过建议数量，多出来的 WiFi 可能搜不到或连不上</div>`:"")+`将创建 <b>${n}</b> 个：`+bands.map(([b,k],j)=>{const s0=st+bands.slice(0,j).reduce((a,x)=>a+x[1],0);return `${esc(b)} ${k} 个（${esc(pre+s0)}${k>1?" ~ "+esc(pre+(s0+k-1)):""}）`}).join("，")+`，网段从 10.0.${st}.x 起`}
 async function mwCreate(btn){const d=MW;const bands={};document.querySelectorAll(".mwBand").forEach(i=>{const v=+i.value||0;if(v>0)bands[i.dataset.band]=(bands[i.dataset.band]||0)+v});
  const n=Object.values(bands).reduce((a,b)=>a+b,0);if(!n)return toast("先填每个频段要建几个");
  const pw=$("mwPw").value;if(!pw&&!d.has_password)return toast("请填 WiFi 密码");if(pw&&pw.length<8)return toast("WiFi 密码至少 8 位");
