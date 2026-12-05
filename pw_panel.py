@@ -956,24 +956,12 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
         d["xray_major"] = int(xv.split(".")[0]) if xv[:2].isdigit() else None
         return d
 
-    def mw_check(self, names=None):
-        info = self.mw_info()
-        diag = self.box_diag()
-        live = self.live() or {}
-        groups = [g for g in info["groups"] if not names or g["name"] in names]
-
-        def one(g):
-            src = g["src"]
-            cmd = (f"echo '#IP'; curl -s -m 8 --interface {src} 'http://ip-api.com/line/?fields=status,country,countryCode,query'; "
-                   f"echo; echo '#DNS'; curl -s -L -m 10 --interface {src} http://edns.ip-api.com/json; "
-                   f"echo; echo '#TK'; curl -s -o /dev/null -m 10 -w '%{{http_code}} %{{time_total}}' --interface {src} https://www.tiktok.com/")
-            res = {"name": g["name"], "ip": None, "country": None, "cc": None, "dns": None, "dns_ip": None,
+    def _mw_probe_all(self, groups):
+        """在盒子上后台跑完所有 WiFi 的实测（每次 4 个并行），面板只用很短的请求去取结果。
+        以前是面板同时发好几个长请求，WiFi 多的盒子扛不住会断开连接，被误报成「WiFi 不通」。"""
+        def parse(name, out):
+            res = {"name": name, "ip": None, "country": None, "cc": None, "dns": None, "dns_ip": None,
                    "tiktok": None, "tiktok_ms": None}
-            try:
-                _, out = self.sh(cmd, timeout=45)
-            except (Err, *NETERR) as e:
-                res["error"] = str(e)
-                return res
             part = {k: v.strip() for k, v in re.findall(r"#(IP|DNS|TK)\n(.*?)(?=\n#(?:IP|DNS|TK)\n|\Z)", out, re.S)}
             ipl = part.get("IP", "").splitlines()
             if ipl and ipl[0] == "success" and len(ipl) >= 4:
@@ -992,8 +980,59 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
                 except (IndexError, ValueError):
                     pass
             return res
-        with ThreadPoolExecutor(max_workers=3) as ex:
-            results = list(ex.map(one, groups))
+
+        todo = [(i, g) for i, g in enumerate(groups) if re.match(r"^\d+\.\d+\.\d+\.\d+$", g.get("src") or "")]
+        if not todo:
+            return [dict(parse(g["name"], ""), error="这个 WiFi 没有固定网段，无法实测") for g in groups]
+        tok = secrets.token_hex(4)
+        d = f"/tmp/pw_mwchk_{tok}"
+        lines = [f"rm -rf /tmp/pw_mwchk_*; mkdir -p {d}",
+                 "run(){ { echo '#IP'; curl -s -m 8 --interface $2 'http://ip-api.com/line/?fields=status,country,countryCode,query'; "
+                 "echo; echo '#DNS'; curl -s -L -m 10 --interface $2 http://edns.ip-api.com/json; "
+                 "echo; echo '#TK'; curl -s -o /dev/null -m 10 -w '%{http_code} %{time_total}' --interface $2 https://www.tiktok.com/; "
+                 f"}} > {d}/$1.tmp 2>&1; mv {d}/$1.tmp {d}/$1.out; }}"]
+        for k, (i, g) in enumerate(todo):
+            lines.append(f"run {i} {g['src']} &" + (" wait" if k % 4 == 3 else ""))
+        lines.append(f"wait; touch {d}/END")
+        script = "\n".join(lines)
+        self.sh(f"cat > {d}.sh <<'PWEOF'\n{script}\nPWEOF\n"
+                f"setsid sh {d}.sh </dev/null >/dev/null 2>&1 & echo STARTED", timeout=20)
+        got, done, fails = {}, False, 0
+        deadline = time.time() + min(300, 40 + 30 * ((len(todo) + 3) // 4))
+        while time.time() < deadline and not done:
+            time.sleep(3)
+            try:
+                _, out = self.sh(f"for f in {d}/*.out; do [ -f \"$f\" ] || continue; b=${{f##*/}}; "
+                                 "echo \"##F ${b%.out}\"; cat \"$f\"; echo; done; "
+                                 f"[ -f {d}/END ] && echo '##END'", timeout=20)
+                fails = 0
+            except (Err, *NETERR):
+                fails += 1
+                if fails >= 5:
+                    break
+                continue
+            for k, body in re.findall(r"^##F (\d+)\n(.*?)(?=^##F \d+\n|^##END|\Z)", out, re.S | re.M):
+                got[int(k)] = body
+            done = "##END" in out
+        try:
+            self.sh(f"rm -rf {d} {d}.sh", timeout=10)
+        except (Err, *NETERR):
+            pass
+        res = []
+        for i, g in enumerate(groups):
+            if i in got:
+                res.append(parse(g["name"], got[i]))
+            else:
+                res.append(dict(parse(g["name"], ""), error="检测没完成（盒子太忙或连接断开），不代表这个 WiFi 不通，请稍后重新体检"))
+        return res
+
+    def mw_check(self, names=None):
+        info = self.mw_info()
+        diag = self.box_diag()
+        live = self.live() or {}
+        groups = [g for g in info["groups"] if not names or g["name"] in names]
+
+        results = self._mw_probe_all(groups)
         procs = live.get("procs") or []
         byname = {g["name"]: g for g in info["groups"]}
         for r_ in results:
@@ -1036,14 +1075,18 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
                                    "或者连上没网。客户反馈某个 WiFi 搜不到时优先考虑这个，建议删掉几个或挪到另一个频段/另一台盒子。",
                            "fix": False})
         assigned = {g["name"] for g in info["groups"] if g["node"]}
-        bad = [r for r in results if (r.get("error") or not r.get("ip") or r.get("tiktok") is False) and r["name"] in assigned]
-        any_ok = any(r["name"] in assigned and r not in bad for r in results)
+        unk = [r["name"] for r in results if r.get("error")]
+        bad = [r for r in results if not r.get("error") and (not r.get("ip") or r.get("tiktok") is False) and r["name"] in assigned]
+        any_ok = any(r["name"] in assigned and r not in bad and not r.get("error") for r in results)
         pr = [r["name"] for r in bad if r.get("proc")] if any_ok else []
         if pr:
             issues.append({"id": "proc", "level": "bad", "title": f"{len(pr)} 个 WiFi 不通，可以单独重启它们的节点程序",
                            "desc": "、".join(pr) + "：其他 WiFi 正常、就它们不通，多半是这个 WiFi 专用的节点程序卡死了。"
                                    "修复：只重启这几个节点程序，几秒就好，不影响其他 WiFi。重启后还不通就是节点本身的问题，请换节点。",
                            "fix": True, "names": [byname[n]["rule"] for n in pr]})
+        if unk:
+            issues.append({"id": "unknown", "level": "warn", "title": f"{len(unk)} 个 WiFi 这次没测完",
+                           "desc": "、".join(unk) + "：盒子太忙或连接中途断开，不代表它们不通。稍后点「重新体检」。", "fix": False})
         rest = [r["name"] for r in bad if r["name"] not in pr]
         if rest:
             issues.append({"id": "fail", "level": "bad", "title": f"{len(rest)} 个 WiFi 实测不通",
@@ -1511,8 +1554,8 @@ def radio_limit(path):
 def mw_summary(info, results, live, partial=False):
     """多 WiFi 体检结果的简要统计，显示在列表里"""
     assigned = {g["name"] for g in info["groups"] if g["node"]}
-    bad = [r["name"] for r in results if r["name"] in assigned and (r.get("error") or not r.get("ip") or r.get("tiktok") is False)]
-    ok = [r["name"] for r in results if r["name"] in assigned and r["name"] not in bad]
+    bad = [r["name"] for r in results if r["name"] in assigned and not r.get("error") and (not r.get("ip") or r.get("tiktok") is False)]
+    ok = [r["name"] for r in results if r["name"] in assigned and r["name"] not in bad and not r.get("error")]
     return {"time": time.time(), "total": len(info["groups"]), "tested": len(results), "partial": partial,
             "ok": len(ok), "bad": bad,
             "unassigned": [g["name"] for g in info["groups"] if not g["node"] and g["special"] != "_direct"],
