@@ -853,7 +853,8 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
                     'c=$( [ -n "$p" ] && tr "\\0" " " < /proc/$p/cmdline ); '
                     '[ -z "$c" ] && c="/tmp/etc/passwall/bin/sing-box run -c $f"; '
                     'for q in $(pgrep -f "$f"); do kill $q; done; sleep 1; '
-                    'setsid sh -c "exec $c" </dev/null >/dev/null 2>&1 & sleep 2; '
+                    'set -- $c; B=$1; shift; rm -f /tmp/pwp_$R.pid; '
+                    'start-stop-daemon -S -b -m -p /tmp/pwp_$R.pid -x "$B" -- "$@"; sleep 2; '
                     'pgrep -f "$f" >/dev/null && echo "#OK $R" || echo "#DEAD $R"; else echo "#NONE $R"; fi; ')
         _, out = self.sh(cmd, timeout=30 + 5 * len(rules))
         ok = re.findall(r"^#OK (\S+)", out, re.M)
@@ -986,7 +987,7 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
             return [dict(parse(g["name"], ""), error="这个 WiFi 没有固定网段，无法实测") for g in groups]
         tok = secrets.token_hex(4)
         d = f"/tmp/pw_mwchk_{tok}"
-        lines = [f"rm -rf /tmp/pw_mwchk_*; mkdir -p {d}",
+        lines = [f"for x in /tmp/pw_mwchk_*; do case $x in {d}*) ;; *) rm -rf $x;; esac; done; mkdir -p {d}",
                  "run(){ { echo '#IP'; curl -s -m 8 --interface $2 'http://ip-api.com/line/?fields=status,country,countryCode,query'; "
                  "echo; echo '#DNS'; curl -s -L -m 10 --interface $2 http://edns.ip-api.com/json; "
                  "echo; echo '#TK'; curl -s -o /dev/null -m 10 -w '%{http_code} %{time_total}' --interface $2 https://www.tiktok.com/; "
@@ -995,8 +996,11 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
             lines.append(f"run {i} {g['src']} &" + (" wait" if k % 4 == 3 else ""))
         lines.append(f"wait; touch {d}/END")
         script = "\n".join(lines)
-        self.sh(f"cat > {d}.sh <<'PWEOF'\n{script}\nPWEOF\n"
-                f"setsid sh {d}.sh </dev/null >/dev/null 2>&1 & echo STARTED", timeout=20)
+        # 用 start-stop-daemon -b 真正放到后台；setsid/& 在 OpenWrt 的 rpcd 下会等脚本跑完才返回，导致超时
+        _, o = self.sh(f"cat > {d}.sh <<'PWEOF'\n{script}\nPWEOF\n"
+                       f"rm -f {d}.pid; start-stop-daemon -S -b -m -p {d}.pid -x /bin/sh -- {d}.sh && echo STARTED", timeout=20)
+        if "STARTED" not in o:
+            raise Err("盒子上启动体检失败：" + o[-200:])
         got, done, fails = {}, False, 0
         deadline = time.time() + min(300, 40 + 30 * ((len(todo) + 3) // 4))
         while time.time() < deadline and not done:
@@ -1015,7 +1019,7 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
                 got[int(k)] = body
             done = "##END" in out
         try:
-            self.sh(f"rm -rf {d} {d}.sh", timeout=10)
+            self.sh(f"rm -rf {d} {d}.sh {d}.pid", timeout=10)
         except (Err, *NETERR):
             pass
         res = []
