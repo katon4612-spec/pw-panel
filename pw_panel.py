@@ -12,7 +12,7 @@ PassWall 节点状态面板（单文件，只用 Python 自带库，无需安装
 """
 import base64, http.client, ipaddress, json, os, re, secrets, socket, ssl, sys, threading, time, traceback
 import urllib.parse, urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -896,11 +896,11 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
         return {"google": {"ok": bool(okms), "ms": min(okms) if okms else None, "tested": len(gs), "passed": len(okms)},
                 "baidu": b}
 
-    def exit_ip(self):
+    def exit_ip(self, want_dns=True):
         """盒子当前出口 IP（经 PassWall 后实际对外的 IP）+ 国家/运营商。"""
         try:
             _, out = self.sh("curl -s -m 8 'http://ip-api.com/json?fields=status,country,countryCode,regionName,city,isp,org,query&lang=zh-CN'; "
-                             "echo; echo '#DNS'; IP=$(curl -s -L -m 10 http://edns.ip-api.com/json | grep -o '\"ip\": *\"[^\"]*\"' | head -1 | cut -d'\"' -f4); "
+                             + ("" if want_dns else "exit 0; ") + "echo; echo '#DNS'; IP=$(curl -s -L -m 10 http://edns.ip-api.com/json | grep -o '\"ip\": *\"[^\"]*\"' | head -1 | cut -d'\"' -f4); "
                              "[ -n \"$IP\" ] && curl -s -m 8 \"http://ip-api.com/json/$IP?fields=status,country,countryCode,isp,query&lang=zh-CN\"",
                              timeout=35)
         except (Err, *NETERR):
@@ -1610,7 +1610,16 @@ def check_router(r):
             s["baidu"] = c.connect_test(DOMESTIC_URL, "baidu")
         g, b = s["google"]["ok"], s["baidu"]["ok"]
         if g or b:
-            s["exit"] = c.exit_ip()
+            dc = DNS_CACHE.get(r["id"])
+            e = c.exit_ip(want_dns=not dc or time.time() - dc.get("t", 0) > 1800)
+            if e:
+                if e.get("dns"):
+                    DNS_CACHE[r["id"]] = {"t": time.time(), "ip": e["ip"], "dns": e["dns"]}
+                elif dc and dc.get("ip") == e["ip"]:
+                    e["dns"] = dc["dns"]
+                elif dc:
+                    dc["t"] = 0   # 出口变了：下次重新查 DNS
+            s["exit"] = e
         lv = c.live()
         if lv:
             s["uptime"] = lv["uptime"]
@@ -1731,10 +1740,28 @@ def check_many(ids=None):
     if not routers:
         return
     fm = frps_map()
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        results = list(ex.map(check_router, routers))
     alerts = []
-    for r, s in zip(routers, results):
+    # 并发检测，哪台先测完就先显示哪台（以前要等全部测完才一起显示）
+    with ThreadPoolExecutor(max_workers=24) as ex:
+        futs = {ex.submit(check_router, r): r for r in routers}
+        for fu in as_completed(futs):
+            r = futs[fu]
+            try:
+                s = fu.result()
+            except Exception as e:  # noqa
+                traceback.print_exc()
+                s = {"time": time.time(), "level": "error", "msg": f"检测出错：{e}"}
+            with CHECK_LOCK:
+                finish_check(r, s, fm, alerts)
+    if ids is None:
+        LAST_FULL["time"] = time.time()
+    save_status()
+    if alerts:
+        notify("PassWall 面板提醒\n" + "\n".join(alerts))
+
+
+def finish_check(r, s, fm, alerts):
+    if True:
         if fm is not None:
             on = fm["name"].get(r.get("frp_name")) if r.get("frp_name") in fm["name"] else fm["port"].get(str(r["port"]))
             s["frp"] = on
@@ -1777,10 +1804,39 @@ def check_many(ids=None):
                 alerts.append(f"❌ {r['name']}：{LEVEL_TEXT.get(s['level'])}。{s['msg']}")
             elif s["level"] == "ok":
                 alerts.append(f"✅ {r['name']}：已恢复正常（节点 {s['node_name']}）")
-    if ids is None:
-        LAST_FULL["time"] = time.time()
-    if alerts:
-        notify("PassWall 面板提醒\n" + "\n".join(alerts))
+
+
+STATUS_PATH = os.path.join(BASE, "pw_panel_status.json")
+CHECK_LOCK = threading.Lock()
+DNS_CACHE = {}   # router_id -> {"t", "ip", "dns"}：DNS 归属 30 分钟查一次，省时间
+
+
+def save_status():
+    """把检测结果存到文件：面板更新/重启后马上能看到上次的结果，不用等全部重新检测"""
+    try:
+        with CHECK_LOCK:
+            data = json.dumps({"status": STATUS, "mwsum": MWSUM, "last_exit": LAST_EXIT, "dns": DNS_CACHE,
+                               "last_full": LAST_FULL.get("time")}, ensure_ascii=False)
+        with open(STATUS_PATH + ".tmp", "w", encoding="utf-8") as f:
+            f.write(data)
+        os.replace(STATUS_PATH + ".tmp", STATUS_PATH)
+    except (OSError, TypeError, ValueError):
+        traceback.print_exc()
+
+
+def load_status():
+    try:
+        with open(STATUS_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return
+    ids = {r["id"] for r in CFG["routers"]}
+    STATUS.update({k: v for k, v in (d.get("status") or {}).items() if k in ids})
+    MWSUM.update({k: v for k, v in (d.get("mwsum") or {}).items() if k in ids})
+    LAST_EXIT.update({k: v for k, v in (d.get("last_exit") or {}).items() if k in ids})
+    DNS_CACHE.update({k: v for k, v in (d.get("dns") or {}).items() if k in ids})
+    if d.get("last_full"):
+        LAST_FULL["time"] = d["last_full"]
 
 
 def post_boot(r):
@@ -1906,6 +1962,7 @@ def bg_loop():
         iv = int(CFG.get("check_interval_min") or 0)
         if iv > 0 and not LAST_FULL["running"]:
             LAST_FULL["running"] = True
+            LAST_FULL["started"] = time.time()
             try:
                 check_many(None)
             except Exception:
@@ -1936,7 +1993,8 @@ def pub_router(r):
 
 def api_state(_=None):
     return {"routers": [pub_router(r) for r in CFG["routers"]], "last_full": LAST_FULL["time"],
-            "checking": LAST_FULL["running"], "interval": CFG.get("check_interval_min")}
+            "checking": LAST_FULL["running"], "check_started": LAST_FULL.get("started"),
+            "interval": CFG.get("check_interval_min")}
 
 
 def api_check(b):
@@ -1946,6 +2004,7 @@ def api_check(b):
         if LAST_FULL["running"]:
             raise Err("已经在全部检测中，请稍等")
         LAST_FULL["running"] = True
+        LAST_FULL["started"] = time.time()
         try:
             check_many(None)
         finally:
@@ -2963,7 +3022,8 @@ function render(){
  $("sum").innerHTML=`<span class="chip ${FILTER===null?"on":""}" onclick="FILTER=null;render()">全部 <b>${S.routers.length}</b></span>`+
   Object.keys(ORD).filter(k=>cnt[k]).map(k=>`<span class="chip ${FILTER===k?"on":""}" onclick="FILTER='${k}';render()"><span class="dot bg-${LV[k][1]}"></span>${LV[k][0]} <b>${cnt[k]}</b></span>`).join("")+
   (nexp?`<span class="chip ${FILTER==="exp"?"on":""}" onclick="FILTER='exp';render()">⏰ 即将到期 <b>${nexp}</b></span>`:"");
- $("meta").textContent=(S.checking?"正在全部检测… ":"")+"上次全部检测："+ago(S.last_full)+(S.interval>0?`，每 ${S.interval} 分钟自动检测`:"，自动检测已关闭");
+ const fresh=S.checking&&S.check_started?S.routers.filter(r=>r.status&&r.status.time>=S.check_started).length:0;
+ $("meta").textContent=(S.checking?`正在全部检测…（已完成 ${fresh}/${S.routers.length}）`:"")+"上次全部检测："+ago(S.last_full)+(S.interval>0?`，每 ${S.interval} 分钟自动检测`:"，自动检测已关闭");
  $("btnAll").disabled=!!S.checking;$("btnAll").textContent=S.checking?"检测中…":"全部检测";
  let rs=S.routers.filter(r=>(!q||[r.name,r.note,r.port,r.frp_name,...((r.status&&r.status.wifi)||[]).map(w=>w.ssid)].join(" ").toLowerCase().includes(q))
    &&(FILTER===null||(FILTER==="exp"?((expInfo(r)||{left:99}).left<=7):lvl(r)===FILTER)));
@@ -3015,7 +3075,9 @@ async function openHist(id){const title=id?R(id).name+" · 记录":"全部记录
  catch(e){$("mb").innerHTML=`<p class="bad">${esc(e.message)}</p>`}}
 async function rebootBox(id,btn){if(!await ask(`重启「${R(id).name}」整台盒子？\n客户会断网 1~3 分钟，等它自己恢复。`))return;btn.disabled=true;btn.textContent="重启中…";
  try{await api("/api/reboot",{id});toast("已发送重启命令，1~3 分钟后点「检测」",6000);await load()}catch(e){toast(e.message,6000)}finally{btn.disabled=false;btn.textContent="重启盒子"}}
-async function checkAll(){$("btnAll").disabled=true;$("btnAll").textContent="检测中…";try{S=await api("/api/check",{});render();toast("全部检测完成")}catch(e){toast(e.message);load()}}
+let CHK=false;
+async function checkAll(){$("btnAll").disabled=true;$("btnAll").textContent="检测中…";CHK=true;const t=setInterval(load,2500);
+ try{S=await api("/api/check",{});render();toast("全部检测完成")}catch(e){toast(e.message);load()}finally{CHK=false;clearInterval(t)}}
 async function checkOne(id,btn){btn.disabled=true;btn.textContent="…";try{S=await api("/api/check",{id});render()}catch(e){toast(e.message)}finally{btn.disabled=false;btn.textContent="检测"}}
 const R=id=>S.routers.find(r=>r.id===id);
 async function openNodes(id){openM(R(id).name+" · 节点",'<p class="muted">正在登录后台读取节点…</p>');
@@ -3312,7 +3374,7 @@ async function saveSettings(){const b={frps:{url:$("s_fu").value,user:$("s_fn").
  allow_ips:$("s_ip").value,auto_import:$("s_ai").checked};
  try{await api("/api/settings/save",b);closeM();toast(b.panel_password?"已保存，面板密码已改，请重新登录":"已保存");load()}catch(e){toast(e.message)}}
 async function testNotify(){try{await api("/api/settings/save",{frps:{},telegram:{bot_token:$("s_tt").value,chat_id:$("s_tc").value},notify_webhook:$("s_wh").value});await api("/api/settings/test_notify",{});toast("已发送，去看看收到没")}catch(e){toast(e.message)}}
-load();setInterval(()=>{if(S.routers.some(r=>r.restarting)||Date.now()%20000<5000)load()},5000);
+load();setInterval(()=>{if(!CHK&&(S.checking||S.routers.some(r=>r.restarting)||Date.now()%20000<6000))load()},3000);
 </script></body></html>"""
 
 
@@ -3321,6 +3383,7 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1].isdigit():
         port = int(sys.argv[1])
     srv = ThreadingHTTPServer((host, port), Handler)
+    load_status()
     threading.Thread(target=bg_loop, daemon=True).start()
     print(f"PassWall 面板已启动： http://{'127.0.0.1' if host in ('0.0.0.0','') else host}:{port}")
     print(f"登录账号：{CFG['panel_user']}   密码：{CFG['panel_password']}")
