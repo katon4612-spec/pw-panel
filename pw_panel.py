@@ -2789,7 +2789,9 @@ details.auto{border:1px dashed var(--line2);border-radius:10px;padding:8px 12px;
 .mwn{display:flex;gap:6px;align-items:center;padding:3px 0;font-size:13px}.cur td:first-child{box-shadow:inset 3px 0 0 var(--pri)}
 .empty{padding:56px;text-align:center;color:var(--muted);background:var(--card);border:1px dashed var(--line2);border-radius:var(--r);font-size:15px}
 .cl{font-size:11px;padding:0 4px;border-radius:4px;background:#E8F3EC;color:#3B8A5A}.cl0{background:#F2F2F2;color:var(--muted)}
-.mwl{cursor:pointer;margin-top:2px}.mwl:hover{text-decoration:underline}
+.mwl{cursor:pointer;margin-top:2px}.m-only{display:none}#toTop{display:none}
+.wmore{display:inline-block;margin-top:3px;font-size:12px;color:var(--pri);cursor:pointer;white-space:nowrap}.wmore:hover{text-decoration:underline}
+.wgrid{display:grid;grid-template-columns:repeat(2,minmax(0,max-content));gap:0 14px}.mwl:hover{text-decoration:underline}
 .cc{display:inline-block;min-width:22px;padding:0 4px;border-radius:4px;background:#E8F3EC;color:#3B8A5A;font-size:11px;font-weight:700;text-align:center;line-height:17px}.cc-bad{background:#FBE9E7;color:var(--bad)}.cc-off{background:#EEE;color:var(--muted)}.cc-warn{background:#FFF3E0;color:var(--warn)}
 .mono{font-family:ui-monospace,Consolas,monospace;font-size:13px}.xisp{max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wf{max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.5}.wf.off{text-decoration:line-through}
@@ -2811,7 +2813,13 @@ main{padding-bottom:110px}
 .tld{flex:none;width:9px;height:9px;border-radius:50%;margin-top:6px}
 @media(max-width:760px){
  .hide-m{display:none}
- header{padding:10px 12px;gap:10px}.brand{width:100%}.actions{margin-left:0;width:100%}.actions button{flex:1;padding:9px 8px}#q{width:100%;order:-1}
+ header{padding:10px 12px;gap:8px}.brand{width:100%}.actions{margin-left:0;width:100%;gap:6px}.actions button{flex:1;padding:9px 6px}#q{width:100%!important;flex:1 1 100%;order:-1}
+ .actions #btnAll{flex:2}.m-hide{display:none}.m-only{display:block;flex:0 0 46px!important;font-size:18px;line-height:1}body.more .m-hide{display:block;flex:1 1 40%}
+ #toTop{position:fixed;right:14px;bottom:22px;width:44px;height:44px;border-radius:50%;background:var(--card);border:1px solid var(--line);box-shadow:var(--sh);font-size:18px;z-index:6;padding:0}
+ body.scrolled #toTop{display:block}body.hasbatch #toTop{bottom:96px}
+ .wfl .wf{font-size:13.5px}.wgrid{grid-template-columns:repeat(2,minmax(0,1fr));gap:0 10px}.wgrid .wf{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ table.main td[data-l="WiFi"]{align-items:flex-start}table.main td[data-l="WiFi"]>.wfl+.wmore{margin-left:0}
+ table.main td[data-l="WiFi"]{flex-wrap:wrap}table.main td[data-l="WiFi"] .wmore{flex-basis:100%;padding-left:54px;margin-top:2px}
  h1{font-size:19px}.sum{width:100%;overflow-x:auto;flex-wrap:nowrap;padding-bottom:2px}.chip{flex:none}
  main{padding:12px 10px 120px}.form{grid-template-columns:1fr}
  table.main,table.main tbody{display:block;border:0;background:none;box-shadow:none}
@@ -2834,8 +2842,9 @@ main{padding-bottom:110px}
 </style></head><body>
 <header><div class="brand"><div class="logo">✳</div><h1>PassWall 节点面板</h1></div><div class="sum" id="sum"></div>
 <div class="actions"><input id="q" placeholder="搜索名称 / WiFi / 备注 / 端口" oninput="render()" style="width:180px">
-<button class="pri" id="btnAll" onclick="checkAll()">全部检测</button><button onclick="openImport()">从 frps 导入</button>
-<button onclick="editRouter()">添加盒子</button><button onclick="openHist()">记录</button><button onclick="openSettings()">设置</button></div></header>
+<button class="pri" id="btnAll" onclick="checkAll()">全部检测</button><button class="m-hide" onclick="openImport()">从 frps 导入</button>
+<button class="m-hide" onclick="editRouter()">添加盒子</button><button onclick="openHist()">记录</button><button onclick="openSettings()">设置</button><button class="m-only" onclick="document.body.classList.toggle('more')" title="更多">⋯</button></div></header>
+<button id="toTop" onclick="scrollTo({top:0,behavior:'smooth'})" title="回到顶部">↑</button>
 <main><div class="muted small" id="meta" style="margin-bottom:8px"></div><div id="list"></div></main>
 <div id="modal" class="modal" hidden onclick="if(event.target===this)closeM()"><div class="box"><div class="mh"><b id="mt"></b><button onclick="closeM()">×</button></div><div class="mb" id="mb"></div></div></div>
 <div id="ask" class="modal" hidden style="z-index:15;align-items:center"><div class="box" style="width:min(460px,100%)"><div class="mb">
@@ -2869,11 +2878,16 @@ function openM(t,h){$("mt").textContent=t;$("mb").innerHTML=h;$("modal").hidden=
 function closeM(){$("modal").hidden=true;NODES=null;WIFI=null;MW=null}
 function ago(ts){if(!ts)return"—";const s=Math.round(Date.now()/1000-ts);return s<60?s+"秒前":s<3600?Math.round(s/60)+"分钟前":Math.round(s/3600)+"小时前"}
 function net(t){if(!t)return'<span class="off">—</span>';if(t.ok===null)return'<span class="off">未知</span>';return t.ok?`<span class="ok">${t.ms??"通"}${t.ms!=null?"ms":""}</span>`:'<span class="bad">不通</span>'}
-function wifiCell(w,cl){if(w==null)return'<span class="off">—</span>';if(!w.length)return'<span class="off small">无 WiFi</span>';
+const WEXP=new Set();
+function wifiCell(w,cl,rid){if(w==null)return'<span class="off">—</span>';if(!w.length)return'<span class="off small">无 WiFi</span>';
  const g={};w.forEach(x=>{const k=x.ssid+"\u0000"+(x.disabled?1:0);(g[k]=g[k]||{ssid:x.ssid,dis:x.disabled,b:[]}).b.push(x.band)});
- return '<div class="wfl">'+Object.values(g).sort((a,b)=>a.dis-b.dis).map(x=>{const b=[...new Set(x.b.filter(Boolean))].join("/");
+ let list=Object.values(g).sort((a,b)=>a.dis-b.dis);const total=list.length,many=total>4,open=WEXP.has(rid);
+ const on=cl?list.reduce((a,x)=>a+(cl[x.ssid]||0),0):null;
+ const tog=many&&rid?`<a class="wmore" onclick="event.stopPropagation();WEXP.${open?"delete":"add"}('${rid}');render()">${open?"收起 ▴":`展开全部 ${total} 个${on!=null?` · 共在线 ${on} 台`:""} ▾`}</a>`:"";
+ if(many&&!open)list=list.slice(0,3);
+ return `<div class="wfl ${many&&open?"wgrid":""}">`+list.map(x=>{const b=[...new Set(x.b.filter(Boolean))].join("/");
   const n=cl?cl[x.ssid]:undefined;
-  return `<div class="wf ${x.dis?"off":""}" title="${esc(x.ssid)}${n!=null?` · 在线 ${n} 台`:""}">${esc(x.ssid)}${b?` <span class="muted small">${b}</span>`:""}${x.dis?' <span class="small">已关</span>':n!=null?` <span class="cl ${n?"":"cl0"}">${n}台</span>`:""}</div>`}).join("")+"</div>"}
+  return `<div class="wf ${x.dis?"off":""}" title="${esc(x.ssid)}${n!=null?` · 在线 ${n} 台`:""}">${esc(x.ssid)}${b?` <span class="muted small">${b}</span>`:""}${x.dis?' <span class="small">已关</span>':n!=null?` <span class="cl ${n?"":"cl0"}">${n}台</span>`:""}</div>`}).join("")+"</div>"+tog}
 function upBadge(s){const u=s.uptime;if(u==null||u>=1800)return"";return ` <span class="pill p-warn xs" title="盒子开机 ${Math.round(u/60)} 分钟">🔄 ${u<60?"刚重启":Math.round(u/60)+" 分钟前重启"}</span>`}
 function mwLine(r){const s=r.status||{},m=r.mwsum,l=s.mw;if(!m&&!l)return"";
  if(r.postboot)return `<div class="small warn mwl" onclick="openMW('${r.id}')">⟳ 刚重启，正在自动体检多 WiFi…</div>`;
@@ -2899,6 +2913,7 @@ function expBadge(r){const e=expInfo(r);if(!e)return"";const c=e.left<0?"p-bad":
  const t=e.left<0?`已过期 ${-e.left} 天`:e.left===0?"今天到期":`剩 ${e.left} 天`;
  return ` <span class="pill ${c} xs" title="到期日 ${e.d}${e.auto?"（从「"+esc(e.src||"")+"」自动识别）":""}">${e.left<=7?"⏰ ":""}${e.d.slice(2).replace(/-/g,".")} · ${t}</span>`}
 const SEL=new Set();
+addEventListener("scroll",()=>document.body.classList.toggle("scrolled",scrollY>600),{passive:true});
 function render(){
  const q=$("q").value.trim().toLowerCase();const cnt={};S.routers.forEach(r=>{const l=lvl(r);cnt[l]=(cnt[l]||0)+1});
  const nexp=S.routers.filter(r=>{const e=expInfo(r);return e&&e.left<=7}).length;
@@ -2923,7 +2938,7 @@ function render(){
   ${r.restarting?`<div class="small warn">⟳ ${esc(r.restarting.label)}：PassWall 重启中（${Math.floor(r.restarting.elapsed/60)}分${r.restarting.elapsed%60}秒 / ${eta(r.restarting.eta)}）</div>`:r.auto_running?'<div class="small warn">⟳ 正在自动切换节点…</div>':(s.msg?`<div class="small ${lc}">${esc(s.msg)}</div>`:"")}
   ${mwLine(r)}
   ${r.auto_log&&Date.now()/1000-r.auto_log.time<86400?`<div class="small ${r.auto_log.fixed?"ok":"bad"}">⟳ ${ago(r.auto_log.time)}：${esc(r.auto_log.text)}</div>`:""}</td>
-  <td data-l="WiFi">${wifiCell(s.wifi,s.clients)}</td><td data-l="出口IP">${exitCell(s)}</td><td class="hide-m" data-l="端口">${esc(r.port)}</td><td class="hide-m nw" data-l="frp">${s.frp===true?'<span class="ok">在线</span>':s.frp===false?'<span class="bad">离线</span>':'<span class="off">—</span>'}</td>
+  <td data-l="WiFi">${wifiCell(s.wifi,s.clients,r.id)}</td><td data-l="出口IP">${exitCell(s)}</td><td class="hide-m" data-l="端口">${esc(r.port)}</td><td class="hide-m nw" data-l="frp">${s.frp===true?'<span class="ok">在线</span>':s.frp===false?'<span class="bad">离线</span>':'<span class="off">—</span>'}</td>
   <td data-l="节点">${esc(s.node_name||"—")}${s.node_count?` <span class="muted small nw">共${s.node_count}个</span>`:""}</td>
   <td data-l="外网" ${s.shunt&&s.google&&s.google.tested?`title="多 WiFi 分流盒子：从 ${s.google.tested} 个 WiFi 实测，${s.google.passed} 个能打开外网"`:""}>${net(s.google)}${s.shunt&&s.google&&s.google.tested?`<div class="muted small nw">${s.google.passed}/${s.google.tested} WiFi</div>`:""}</td><td class="hide-m" data-l="国内">${net(s.baidu)}</td><td class="hide-m muted small nw" data-l="检测">${ago(s.time)}</td>
   <td class="c-ops"><div class="ops"><button class="sm" onclick="checkOne('${r.id}',this)">检测</button><button class="sm" onclick="openNodes('${r.id}')">节点</button><button class="sm" onclick="openWifi('${r.id}')">WiFi</button>
@@ -2935,7 +2950,7 @@ function render(){
 let VISIBLE=[];
 function selOne(id,on){on?SEL.add(id):SEL.delete(id);render()}
 function selAll(on){VISIBLE.forEach(id=>on?SEL.add(id):SEL.delete(id));render()}
-function renderBatch(){const b=$("batch");if(!SEL.size){b.hidden=true;return}b.hidden=false;
+function renderBatch(){const b=$("batch");document.body.classList.toggle("hasbatch",SEL.size>0);if(!SEL.size){b.hidden=true;return}b.hidden=false;
  $("bcount").textContent=`已选 ${SEL.size} 台`}
 async function batchRun(action,extra,q){const ids=[...SEL];if(q&&!await ask(`对选中的 ${ids.length} 台盒子：${q}`))return;
  openM(`批量操作 · ${ids.length} 台`,'<p class="muted">正在执行，每次同时处理 6 台，请稍候…</p>');
