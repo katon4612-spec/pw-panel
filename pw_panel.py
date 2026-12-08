@@ -767,6 +767,8 @@ for i in $(ls /sys/class/net); do
 done
 echo "#FW"; nft list chain inet fw4 input 2>/dev/null | grep 'jump input_lan'
 echo "#RC $(grep -c 'fw4 reload' /etc/rc.local 2>/dev/null)"
+echo "#MEM $(awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{print t, a}' /proc/meminfo)"
+echo "#SB $( { command -v sing-box >/dev/null 2>&1 || [ -e /tmp/etc/passwall/bin/sing-box ] || [ -e /usr/bin/sing-box ]; } && echo 1 || echo 0)"
 echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
 
     def live(self):
@@ -794,6 +796,14 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
             elif line.startswith("#RC "):
                 sect = None
                 d["rc_fix"] = line[4:].strip() not in ("", "0")
+            elif line.startswith("#MEM "):
+                sect = None
+                v = line[5:].split()
+                if len(v) == 2 and all(x.isdigit() for x in v):
+                    d["mem_total"], d["mem_avail"] = int(v[0]) // 1024, int(v[1]) // 1024
+            elif line.startswith("#SB "):
+                sect = None
+                d["sb"] = line[4:].strip() == "1"
             elif line == "#PROC":
                 sect = "proc"
             elif sect == "fw":
@@ -1071,6 +1081,19 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
         if un:
             issues.append({"id": "unassigned", "level": "warn", "title": f"{len(un)} 个 WiFi 没分配节点",
                            "desc": "、".join(un) + "：走的是「其他设备默认」出口。到下面第 3 步分配节点。", "fix": False})
+        sid = info.get("shunt_id")
+        stype = str((self._vals.get(sid) or {}).get("type") or "") if sid else ""
+        nproc = len([f for f in (live.get("procs") or []) if "SOCKS_DNS" not in f])
+        if sid and stype.lower() == "xray" and nproc >= 3 and live.get("sb"):
+            low = live.get("mem_avail") is not None and live["mem_avail"] < 120
+            issues.append({"id": "singbox", "level": "bad" if low else "warn",
+                           "title": f"每个 WiFi 都单独开了一个节点程序（共 {nproc} 个），很占内存"
+                                    + (f"，现在只剩 {live['mem_avail']} MB" if live.get("mem_avail") is not None else ""),
+                           "desc": "分流总节点是 Xray，但节点是 hy2 等 Xray 不支持的协议，PassWall 只能给每个 WiFi 单独开一个 sing-box。"
+                                   "跑几天内存会被占满，WiFi 就会连上没网、后台打不开（51499 就是这样）。"
+                                   "修复：把分流总节点改成 Sing-Box 类型，所有 WiFi 合成 1 个程序（51499 改完内存从 67MB 变成 310MB）。"
+                                   "会先备份配置，PassWall 会重启一次（节点多的盒子要几分钟），期间断网，改完请再体检一次。",
+                           "fix": True})
         over = [x for x in info["radios"] if x["count"] > x["limit"]]
         if over:
             issues.append({"id": "radio_limit", "level": "warn",
@@ -1129,6 +1152,19 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
                 self.ubus("uci", "add", {"config": cfg["app"], "type": "global_xray", "values": {"sniffing_override_dest": "1"}})
             changed = True
             done.append("打开「嗅探覆盖目标地址」")
+        if "singbox" in fixes:
+            info = self.mw_info()
+            if not info["shunt_id"]:
+                raise Err("当前节点不是分流节点")
+            _, o = self.sh(f"cp -p /etc/config/{cfg['app']} /etc/config/{cfg['app']}.bak_singbox && echo BK_OK", timeout=15)
+            if "BK_OK" not in o:
+                raise Err("备份配置失败，没有改动：" + o[-150:])
+            self.ubus("uci", "set", {"config": cfg["app"], "section": info["shunt_id"], "values": {"type": "sing-box"}})
+            g = next((k for k, v in self._vals.items() if v.get(".type") == "global"), None)
+            if g and str(self._vals[g].get("dns_mode") or "").lower() == "xray":
+                self.ubus("uci", "set", {"config": cfg["app"], "section": g, "values": {"dns_mode": "sing-box"}})
+            changed = True
+            done.append(f"分流总节点改为 Sing-Box（原配置备份为 /etc/config/{cfg['app']}.bak_singbox）")
         if "default_exit" in fixes:
             info = self.mw_info()
             if not info["shunt_id"]:
@@ -1631,6 +1667,8 @@ def check_router(r):
             s["clients"] = lv["clients"]
             s["fw_missing"] = lv["fw_missing"]
             s["procs"] = len(lv["procs"])
+            if lv.get("mem_total"):
+                s["mem"] = {"total": lv["mem_total"], "avail": lv["mem_avail"]}
             if lv["fw_missing"]:   # 防火墙漏了 WiFi：重新加载防火墙不断网，直接修
                 try:
                     rc = c.fw_fix()
@@ -1788,6 +1826,11 @@ def finish_check(r, s, fm, alerts):
             elif old.get("exit_changed") and time.time() - old["exit_changed"]["time"] < 86400:
                 s["exit_changed"] = old["exit_changed"]
             LAST_EXIT[r["id"]] = ne
+        ma, oa = (s.get("mem") or {}).get("avail"), (old.get("mem") or {}).get("avail")
+        if ma is not None and ma < 60 and (oa is None or oa >= 60):
+            txt = f"内存只剩 {ma} MB（共 {s['mem']['total']} MB），快满了：WiFi 可能会连上没网、后台打不开"
+            hist(r, "status", txt, ok=False)
+            alerts.append(f"⚠️ {r['name']}：{txt}。多 WiFi 盒子请在「📶 WiFi」体检里一键改用 Sing-Box")
         prev = old.get("level")
         if s.get("boot") is None and old.get("boot"):
             s["boot"] = old["boot"]
@@ -2124,7 +2167,7 @@ def api_mw_check(b):
 def api_mw_fix(b):
     r = get_router(b["id"])
     c = client_for(b)
-    fixes = [x for x in (b.get("fixes") or []) if x in ("patch", "override", "default_exit", "fw", "proc")]
+    fixes = [x for x in (b.get("fixes") or []) if x in ("patch", "override", "default_exit", "fw", "proc", "singbox")]
     if not fixes:
         raise Err("没有选择要修复的项目")
     c.load_config()
@@ -2994,6 +3037,7 @@ function wifiCell(w,cl,rid){if(w==null)return'<span class="off">—</span>';if(!
  return `<div class="wfl ${many&&open?"wgrid":""}">`+list.map(x=>{const b=[...new Set(x.b.filter(Boolean))].join("/");
   const n=cl?cl[x.ssid]:undefined;
   return `<div class="wf ${x.dis?"off":""}" title="${esc(x.ssid)}${n!=null?` · 在线 ${n} 台`:""}">${esc(x.ssid)}${b?` <span class="muted small">${b}</span>`:""}${x.dis?' <span class="small">已关</span>':n!=null?` <span class="cl ${n?"":"cl0"}">${n}台</span>`:""}</div>`}).join("")+"</div>"+tog}
+function memBadge(s){const m=s.mem;if(!m||m.avail==null||m.avail>=120)return"";return ` <span class="pill ${m.avail<60?"p-bad":"p-warn"} xs" title="可用内存 ${m.avail} MB / 共 ${m.total} MB。内存满了 WiFi 会连上没网、后台打不开">🧠 内存剩 ${m.avail}MB</span>`}
 function upBadge(s){const u=s.uptime;if(u==null||u>=1800)return"";return ` <span class="pill p-warn xs" title="盒子开机 ${Math.round(u/60)} 分钟">🔄 ${u<60?"刚重启":Math.round(u/60)+" 分钟前重启"}</span>`}
 function mwLine(r){const s=r.status||{},m=r.mwsum,l=s.mw;if(!m&&!l)return"";
  if(r.postboot)return `<div class="small warn mwl" onclick="openMW('${r.id}')">⟳ 刚重启，正在自动体检多 WiFi…</div>`;
@@ -3041,7 +3085,7 @@ function render(){
  rs.map(r=>{const s=r.status||{},l=lvl(r),[lt,lc]=LV[l];
   return `<tr class="${SEL.has(r.id)?"sel":""}"><td class="ck"><input type="checkbox" ${SEL.has(r.id)?"checked":""} onclick="selOne('${r.id}',this.checked)"></td>
   <td class="c-st">${r.restarting?'<span class="pill p-warn"><i></i>重启中</span>':`<span class="pill p-${lc}"><i></i>${lt}</span>`}</td>
-  <td class="c-name"><b>${esc(r.name)}</b>${r.new?' <span class="tag" style="background:#E8F3EC;color:#3B8A5A" title="frps 自动加入的新盒子，点「编辑」改个名字后标记消失">新</span>':""}${r.auto_switch?' <span class="tag" title="已开启自动切换节点">自动</span>':""}${expBadge(r)}${upBadge(s)}${r.note?` <span class="muted small">${esc(r.note)}</span>`:""}
+  <td class="c-name"><b>${esc(r.name)}</b>${r.new?' <span class="tag" style="background:#E8F3EC;color:#3B8A5A" title="frps 自动加入的新盒子，点「编辑」改个名字后标记消失">新</span>':""}${r.auto_switch?' <span class="tag" title="已开启自动切换节点">自动</span>':""}${expBadge(r)}${upBadge(s)}${memBadge(s)}${r.note?` <span class="muted small">${esc(r.note)}</span>`:""}
   ${r.restarting?`<div class="small warn">⟳ ${esc(r.restarting.label)}：PassWall 重启中（${Math.floor(r.restarting.elapsed/60)}分${r.restarting.elapsed%60}秒 / ${eta(r.restarting.eta)}）</div>`:r.auto_running?'<div class="small warn">⟳ 正在自动切换节点…</div>':(s.msg?`<div class="small ${lc}">${esc(s.msg)}</div>`:"")}
   ${mwLine(r)}
   ${r.auto_log&&Date.now()/1000-r.auto_log.time<86400?`<div class="small ${r.auto_log.fixed?"ok":"bad"}">⟳ ${ago(r.auto_log.time)}：${esc(r.auto_log.text)}</div>`:""}</td>
@@ -3230,7 +3274,7 @@ async function mwCheck(btn){const d=MW;const names=[...d.sel];d.checking=names.l
  catch(e){if(MW){MW.checking=0;renderMW()}toast(e.message,8000)}}
 async function mwFix(btn){const d=MW;const els=[...document.querySelectorAll(".fixc:checked")];const fixes=els.map(c=>c.value);if(!fixes.length)return toast("先勾选要修复的项目");
  const pe=els.find(c=>c.value==="proc");const proc_rules=pe?pe.dataset.names.split(",").filter(Boolean):[];
- const node=$("fixNode")?$("fixNode").value:null;const T={fw:"重新加载防火墙并加上开机自动修复（不断网）",proc:"单独重启这几个 WiFi 的节点程序："+proc_rules.join("、")+"（几秒，不影响其他 WiFi）",patch:"修补 PassWall 的 FakeDNS bug（先备份原文件）",override:"打开「嗅探覆盖目标地址」",default_exit:"默认出口改为「"+((d.check.nodes.find(n=>n.id===node)||{}).remarks||"")+"」（主网络等也会改走这个节点）"};
+ const node=$("fixNode")?$("fixNode").value:null;const T={singbox:"分流总节点改成 Sing-Box（所有 WiFi 合成 1 个程序，省内存；先备份配置）",fw:"重新加载防火墙并加上开机自动修复（不断网）",proc:"单独重启这几个 WiFi 的节点程序："+proc_rules.join("、")+"（几秒，不影响其他 WiFi）",patch:"修补 PassWall 的 FakeDNS bug（先备份原文件）",override:"打开「嗅探覆盖目标地址」",default_exit:"默认出口改为「"+((d.check.nodes.find(n=>n.id===node)||{}).remarks||"")+"」（主网络等也会改走这个节点）"};
  const heavy=fixes.some(f=>!["fw","proc"].includes(f));
  if(!await ask("在「"+R(d.id).name+"」上修复：\n· "+fixes.map(f=>T[f]).join("\n· ")+(heavy?"\n\nPassWall 会重启一次（节点多的盒子约几分钟），期间客户断网。完成后建议再体检一次。":"\n\n不需要重启 PassWall，修完会自动再体检一次。")))return;
  btn.disabled=true;btn.textContent="修复中…";
