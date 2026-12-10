@@ -52,6 +52,8 @@ DEFAULT_CONFIG = {
     "auto_import": True,      # frps 出现新的软路由后台端口时自动加入
     "ignored_frp": [],        # 删除过的盒子（frp 代理名或端口），自动导入时跳过
     "update_repo": "katon4612-spec/pw-panel",
+    "nightly_hour": 5,        # 每天早间巡检的时间（北京时间几点），-1 = 关闭
+    "reboot_hour": 7,         # 一键标准化时给盒子加的「每天自动重启」时间（北京时间）
     "routers": [],
 }
 
@@ -1123,6 +1125,108 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
                 "default_node": info["default_node"], "nodes": info["nodes"], "groups": info["groups"],
                 "summary": mw_summary(info, results, live, partial=bool(names))}
 
+    RISK_SH = r"""echo "#CRON $(grep -c 'pw-daily-reboot' /etc/crontabs/root 2>/dev/null)"
+echo "#RC $(grep -c 'fw4 reload' /etc/rc.local 2>/dev/null)"
+echo "#TZ $(date +%z)"
+echo "#FW4 $(command -v fw4 >/dev/null 2>&1 && echo 1 || echo 0)"
+echo "#SSD $(command -v start-stop-daemon >/dev/null 2>&1 && echo 1 || echo 0)"
+"""
+
+    def risk_scan(self):
+        """检查这台盒子有没有已知的配置隐患（这几天 51499、43599 出过的问题）"""
+        cfg = self.load_config()
+        info = self.mw_info()
+        live = self.live() or {}
+        try:
+            _, out = self.sh(self.RISK_SH, timeout=20)
+        except (Err, *NETERR):
+            out = ""
+        kv = dict(re.findall(r"^#(\w+) ?(.*)$", out, re.M))
+        wl = self._uci("wireless")
+        radios = []
+        for k, v in wl.items():
+            if v.get(".type") != "wifi-device":
+                continue
+            radios.append({"id": k, "band": self._band(v), "channel": str(v.get("channel") or ""),
+                           "htmode": str(v.get("htmode") or ""), "disabled": v.get("disabled") == "1",
+                           "count": sum(1 for x in wl.values() if x.get(".type") == "wifi-iface" and x.get("device") == k
+                                        and x.get("disabled") != "1")})
+        multi = len(info["groups"]) >= 2
+        risks = []
+        sid = info.get("shunt_id")
+        stype = str((self._vals.get(sid) or {}).get("type") or "") if sid else ""
+        nproc = len([f for f in (live.get("procs") or []) if "SOCKS_DNS" not in f])
+        if sid and stype.lower() == "xray" and nproc >= 3 and live.get("sb"):
+            risks.append({"id": "singbox", "level": "bad", "heavy": True,
+                          "title": f"每个 WiFi 一个节点程序（{nproc} 个）",
+                          "desc": "内存会被慢慢吃满，WiFi 连上没网、后台打不开。改成 Sing-Box 分流后合成 1 个程序。"
+                                  "要重启 PassWall（所有 WiFi 断几分钟），请挑没人用的时间修。"})
+        r160 = [x for x in radios if "160" in x["htmode"] and not x["disabled"]]
+        if r160:
+            risks.append({"id": "he160", "level": "bad",
+                          "title": "5G 频宽 160MHz",
+                          "desc": "跟周围 WiFi 重叠多，苹果手机会提示「频段正被附近的多个其他网络使用」连不上。"
+                                  "改成 80MHz，5G 的 WiFi 断开约 10 秒，2.4G 不受影响。", "radios": [x["id"] for x in r160]})
+        over = [x for x in radios if x["count"] > radio_limit("")["limit"] or
+                (x["count"] > 7 and any(y["id"] == x["id"] and y.get("chip") == "高通" for y in info["radios"]))]
+        if over:
+            risks.append({"id": "toomany", "level": "warn", "fix": False,
+                          "title": "WiFi 太多：" + "、".join(f"{x['band']} {x['count']} 个" for x in over),
+                          "desc": "超过芯片建议上限，后面的 WiFi 可能搜不到或连不上，建议减少或挪到别的盒子。"})
+        if multi and kv.get("CRON", "0").strip() in ("", "0"):
+            risks.append({"id": "reboot", "level": "warn",
+                          "title": "没有每天自动重启",
+                          "desc": "多 WiFi 盒子长时间运行后内存会被慢慢占满。加上每天定时自动重启（时间在「设置」里改），"
+                                  "重启时 WiFi 断几分钟。"})
+        if multi and kv.get("FW4", "0").strip() == "1" and kv.get("RC", "0").strip() in ("", "0"):
+            risks.append({"id": "fw", "level": "warn",
+                          "title": "没有开机防火墙自动修复",
+                          "desc": "盒子重启后可能出现 WiFi 没被防火墙放行（连上一直转圈）。加上开机自动修复，不断网。"})
+        return {"time": time.time(), "risks": risks, "radios": radios, "multi": multi,
+                "mem": {"total": live.get("mem_total"), "avail": live.get("mem_avail")} if live.get("mem_total") else None,
+                "tz": kv.get("TZ", "").strip()}
+
+    def risk_fix(self, fixes, reboot_hour=7):
+        """返回 (做了什么, 是否改了 PassWall 配置需要重启)"""
+        done, changed = [], False
+        if "he160" in fixes:
+            wl = self._uci("wireless")
+            rs = [k for k, v in wl.items() if v.get(".type") == "wifi-device" and "160" in str(v.get("htmode") or "")]
+            if rs:
+                cmd = "[ -f /etc/config/wireless.bak_he160 ] || cp -p /etc/config/wireless /etc/config/wireless.bak_he160; "
+                for k in rs:
+                    if not re.match(r"^[A-Za-z0-9_]+$", k):
+                        continue
+                    cmd += f"m=$(uci -q get wireless.{k}.htmode); uci set wireless.{k}.htmode=\"${{m%160}}80\"; "
+                cmd += ("uci commit wireless; printf 'wifi up %s\\nsleep 25\\nfw4 reload >/dev/null 2>&1\\n' \"" + " ".join(rs)
+                        + "\" > /tmp/pw_wifiup.sh; rm -f /tmp/pw_wifiup.pid; "
+                        "start-stop-daemon -S -b -m -p /tmp/pw_wifiup.pid -x /bin/sh -- /tmp/pw_wifiup.sh && echo WIFI_OK")
+                _, o = self.sh(cmd, timeout=25)
+                if "WIFI_OK" not in o:
+                    raise Err("改 5G 频宽失败：" + o[-200:])
+                done.append("5G 频宽改为 80MHz（5G WiFi 断开约 10 秒，原配置备份为 wireless.bak_he160）")
+        if "reboot" in fixes:
+            h = int(reboot_hour) % 24
+            _, tz = self.sh("date +%z", timeout=10)
+            m = re.search(r"([+-])(\d\d)(\d\d)", tz)
+            off = (1 if m.group(1) == "+" else -1) * int(m.group(2)) if m else 8
+            hb = (h - 8 + off) % 24      # 北京时间 → 盒子本地时间
+            _, o = self.sh("grep -v 'pw-daily-reboot' /etc/crontabs/root > /tmp/pw_cron 2>/dev/null; "
+                           f"echo '0 {hb} * * * sleep 70 && touch /etc/banner && reboot # pw-daily-reboot' >> /tmp/pw_cron; "
+                           "cp /tmp/pw_cron /etc/crontabs/root && /etc/init.d/cron restart >/dev/null 2>&1; "
+                           "grep -q pw-daily-reboot /etc/crontabs/root && echo CRON_OK", timeout=20)
+            if "CRON_OK" not in o:
+                raise Err("加定时重启失败：" + o[-200:])
+            done.append(f"每天北京时间 {h} 点自动重启")
+        if "fw" in fixes:
+            self.fw_fix()
+            done.append("开机防火墙自动修复")
+        if "singbox" in fixes:
+            d2, ch = self.mw_fix(["singbox"])
+            done += d2
+            changed = changed or ch
+        return done, changed
+
     def mw_fix(self, fixes, default_node=None, proc_rules=None):
         """返回是否改了 uci（改了的话 apply 会自己重启 PassWall）"""
         done, changed = [], False
@@ -1603,6 +1707,8 @@ def mw_summary(info, results, live, partial=False):
 
 
 MWSUM = {}      # router_id -> 最近一次多 WiFi 体检统计
+RISK = {}       # router_id -> 最近一次隐患扫描结果
+NIGHTLY = {"running": False, "last": None, "summary": None}
 LAST_EXIT = {}  # router_id -> 上一次读到的出口 IP（用来发现出口变化）
 POSTBOOT = set()  # 正在做开机后自动体检的盒子
 
@@ -1858,11 +1964,97 @@ CHECK_LOCK = threading.Lock()
 DNS_CACHE = {}   # router_id -> {"t", "ip", "dns"}：DNS 归属 30 分钟查一次，省时间
 
 
+def bj_now():
+    import datetime
+    return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+
+
+def risk_scan_many(routers, workers=8):
+    def one(r):
+        try:
+            return r, Router(r).login().risk_scan()
+        except (Err, *NETERR) as e:
+            return r, {"time": time.time(), "error": str(e), "risks": []}
+        except Exception as e:  # noqa
+            traceback.print_exc()
+            return r, {"time": time.time(), "error": f"扫描出错：{e}", "risks": []}
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for r, res in ex.map(one, routers):
+            RISK[r["id"]] = res
+    save_status()
+
+
+def nightly_job():
+    """每天早间（默认北京时间 5 点）巡检：隐患扫描 + 多 WiFi 盒子逐个体检，能自动修的（防火墙、卡死的节点程序）直接修，最后推送汇总"""
+    h = int(CFG.get("nightly_hour", 5))
+    now = bj_now()
+    today = now.date().isoformat()
+    if h < 0 or now.hour != h or CFG.get("last_nightly") == today or NIGHTLY["running"]:
+        return
+    with LOCK:
+        CFG["last_nightly"] = today
+        save_cfg(CFG)
+    threading.Thread(target=run_nightly, daemon=True).start()
+
+
+def run_nightly():
+    if NIGHTLY["running"]:
+        return
+    NIGHTLY["running"] = True
+    try:
+        rs = [r for r in CFG["routers"] if (STATUS.get(r["id"]) or {}).get("level") != "offline"]
+        risk_scan_many(rs)
+        mw = [r for r in rs if (STATUS.get(r["id"]) or {}).get("mw") or MWSUM.get(r["id"])]
+        bad_lines, fixed = [], []
+
+        def one(r):
+            try:
+                c = Router(r).login()
+                res = c.mw_check()
+                MWSUM[r["id"]] = res["summary"]
+                fx = [i for i in res["issues"] if i["id"] in ("fw", "proc")]
+                if fx:
+                    d, _ = c.mw_fix([i["id"] for i in fx], proc_rules=next((i["names"] for i in fx if i["id"] == "proc"), []))
+                    fixed.append(f"{r['name']}：" + "；".join(d))
+                    hist(r, "fix", "早间巡检自动修复：" + "；".join(d), ok=True)
+                    time.sleep(5)
+                    res = c.mw_check()
+                    MWSUM[r["id"]] = res["summary"]
+                if MWSUM[r["id"]]["bad"]:
+                    bad_lines.append(f"· {r['name']}：{'、'.join(MWSUM[r['id']]['bad'])} 不通")
+            except (Err, *NETERR) as e:
+                bad_lines.append(f"· {r['name']}：体检没完成（{e}）")
+            except Exception:  # noqa
+                traceback.print_exc()
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            list(ex.map(one, mw))
+        save_status()
+        rk = [(r, RISK.get(r["id"]) or {}) for r in rs]
+        rk = [(r, x) for r, x in rk if x.get("risks")]
+        msg = [f"PassWall 面板 · 早间巡检（{bj_now().strftime('%m-%d %H:%M')}）",
+               f"在线盒子 {len(rs)} 台，多 WiFi 盒子体检 {len(mw)} 台"]
+        if bad_lines:
+            msg += ["❌ 有 WiFi 不通："] + bad_lines
+        if fixed:
+            msg += ["🔧 已自动修复："] + ["· " + x for x in fixed]
+        if rk:
+            msg += [f"⚠️ {len(rk)} 台有配置隐患（面板「风险扫描」里一键修）："] + \
+                   [f"· {r['name']}：" + "、".join(i["title"] for i in x["risks"]) for r, x in rk[:15]]
+        if not bad_lines and not rk:
+            msg.append("✅ 全部正常")
+        NIGHTLY["summary"] = {"time": time.time(), "text": "\n".join(msg)}
+        notify("\n".join(msg))
+    finally:
+        NIGHTLY["running"] = False
+        NIGHTLY["last"] = time.time()
+
+
 def save_status():
     """把检测结果存到文件：面板更新/重启后马上能看到上次的结果，不用等全部重新检测"""
     try:
         with CHECK_LOCK:
-            data = json.dumps({"status": STATUS, "mwsum": MWSUM, "last_exit": LAST_EXIT, "dns": DNS_CACHE,
+            data = json.dumps({"status": STATUS, "mwsum": MWSUM, "last_exit": LAST_EXIT, "dns": DNS_CACHE, "risk": RISK,
+                               "nightly": NIGHTLY.get("summary"),
                                "last_full": LAST_FULL.get("time")}, ensure_ascii=False)
         with open(STATUS_PATH + ".tmp", "w", encoding="utf-8") as f:
             f.write(data)
@@ -1882,6 +2074,9 @@ def load_status():
     MWSUM.update({k: v for k, v in (d.get("mwsum") or {}).items() if k in ids})
     LAST_EXIT.update({k: v for k, v in (d.get("last_exit") or {}).items() if k in ids})
     DNS_CACHE.update({k: v for k, v in (d.get("dns") or {}).items() if k in ids})
+    RISK.update({k: v for k, v in (d.get("risk") or {}).items() if k in ids})
+    if d.get("nightly"):
+        NIGHTLY["summary"] = d["nightly"]
     if d.get("last_full"):
         LAST_FULL["time"] = d["last_full"]
 
@@ -2001,7 +2196,7 @@ def bg_loop():
     time.sleep(3)
     restore_auto_log()
     while True:
-        for job in (expiry_notify_daily, auto_import_new):
+        for job in (expiry_notify_daily, auto_import_new, nightly_job):
             try:
                 job()
             except Exception:
@@ -2016,7 +2211,12 @@ def bg_loop():
                 traceback.print_exc()
             finally:
                 LAST_FULL["running"] = False
-        time.sleep(max(iv, 1) * 60)
+        for _ in range(max(iv, 1) * 6):   # 每 10 秒看一次早间巡检的时间到没到
+            time.sleep(10)
+            try:
+                nightly_job()
+            except Exception:
+                traceback.print_exc()
 
 
 # ---------------------------------------------------------------- API
@@ -2034,6 +2234,7 @@ def pub_router(r):
                        "label": rs["label"], "phase": rs["phase"]} if rs else None
     x["host_eff"] = r_host(r)
     x["mwsum"] = MWSUM.get(r["id"])
+    x["risk"] = RISK.get(r["id"])
     x["postboot"] = r["id"] in POSTBOOT
     return x
 
@@ -2041,7 +2242,8 @@ def pub_router(r):
 def api_state(_=None):
     return {"routers": [pub_router(r) for r in CFG["routers"]], "last_full": LAST_FULL["time"],
             "checking": LAST_FULL["running"], "check_started": LAST_FULL.get("started"),
-            "interval": CFG.get("check_interval_min")}
+            "interval": CFG.get("check_interval_min"),
+            "nightly": {"running": NIGHTLY["running"], "summary": NIGHTLY.get("summary"), "hour": CFG.get("nightly_hour", 5)}}
 
 
 def api_check(b):
@@ -2162,6 +2364,42 @@ def api_mw_check(b):
     if not b.get("names"):
         MWSUM[b["id"]] = res["summary"]
     return res
+
+
+def api_risk_scan(b):
+    ids = b.get("ids")
+    rs = [r for r in CFG["routers"] if (not ids or r["id"] in ids)]
+    if not ids:
+        rs = [r for r in rs if (STATUS.get(r["id"]) or {}).get("level") != "offline"]
+    risk_scan_many(rs)
+    return {"risk": {r["id"]: RISK.get(r["id"]) for r in rs}}
+
+
+def api_risk_fix(b):
+    r = get_router(b["id"])
+    c = client_for(b)
+    fixes = [x for x in (b.get("fixes") or []) if x in ("singbox", "he160", "reboot", "fw")]
+    if not fixes:
+        raise Err("没有选择要修复的项目")
+    c.load_config()
+    mark = c.pw_mark()
+    done, changed = c.risk_fix(fixes, int(CFG.get("reboot_hour", 7)))
+    if not changed:
+        hist(r, "fix", "一键标准化：" + "；".join(done), ok=True)
+        try:
+            RISK[r["id"]] = c.risk_scan()
+        except (Err, *NETERR):
+            pass
+        return {"done": done, "restarting": False, "risk": RISK.get(r["id"])}
+    RISK.pop(r["id"], None)
+    return {"done": done, **pw_watch(r, c, mark, "一键标准化：" + "、".join(done), "fix", kick_after=25)}
+
+
+def api_nightly_run(b):
+    if NIGHTLY["running"]:
+        raise Err("早间巡检正在进行中")
+    threading.Thread(target=run_nightly, daemon=True).start()
+    return {"started": True}
 
 
 def api_mw_fix(b):
@@ -2548,6 +2786,12 @@ def api_settings_save(b):
                 CFG[k] = str(b[k]).strip()
         if "check_interval_min" in b:
             CFG["check_interval_min"] = max(0, int(b["check_interval_min"] or 0))
+        for k in ("nightly_hour", "reboot_hour"):
+            if str(b.get(k, "")).strip() not in ("",):
+                v = int(b[k])
+                if not -1 <= v <= 23:
+                    raise Err("时间请填 0~23（北京时间几点），-1 = 关闭")
+                CFG[k] = v
         for k in SECRET_KEYS:
             if b.get(k):
                 CFG[k] = b[k]
@@ -2707,6 +2951,7 @@ def api_test_notify(_):
 POST_ROUTES = {
     "/api/check": api_check, "/api/nodes": api_nodes, "/api/test_node": api_test_node,
     "/api/switch": api_switch, "/api/add_link": api_add_link, "/api/autofix": api_autofix, "/api/restart": api_restart, "/api/pw_set": api_pw_set, "/api/mw": api_mw, "/api/mw/add": api_mw_add,
+    "/api/risk/scan": api_risk_scan, "/api/risk/fix": api_risk_fix, "/api/nightly/run": api_nightly_run,
     "/api/mw/set": api_mw_set, "/api/mw/check": api_mw_check, "/api/mw/fix": api_mw_fix, "/api/mw/create": api_mw_create, "/api/mw/del": api_mw_del, "/api/del_node": api_del_node, "/api/wifi": api_wifi, "/api/wifi/save": api_wifi_save,
     "/api/router/save": api_router_save, "/api/router/delete": api_router_delete, "/api/batch": api_batch, "/api/reboot": api_reboot,
     "/api/history": api_history, "/api/restore": api_restore,
@@ -2938,7 +3183,9 @@ details.auto{border:1px dashed var(--line2);border-radius:10px;padding:8px 12px;
 .mwn{display:flex;gap:6px;align-items:center;padding:3px 0;font-size:13px}.cur td:first-child{box-shadow:inset 3px 0 0 var(--pri)}
 .empty{padding:56px;text-align:center;color:var(--muted);background:var(--card);border:1px dashed var(--line2);border-radius:var(--r);font-size:15px}
 .cl{font-size:11px;padding:0 4px;border-radius:4px;background:#E8F3EC;color:#3B8A5A}.cl0{background:#F2F2F2;color:var(--muted)}
-.mwl{cursor:pointer;margin-top:2px}.m-only{display:none}#toTop{display:none}
+.mwl{cursor:pointer;margin-top:2px}
+.rkbox{border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-bottom:10px;background:var(--card)}.rkh{margin-bottom:6px}
+.rkbox .iss{display:flex;gap:8px;align-items:flex-start;margin:6px 0;cursor:pointer}.m-only{display:none}#toTop{display:none}
 .wmore{display:inline-block;margin-top:3px;font-size:12px;color:var(--pri);cursor:pointer;white-space:nowrap}.wmore:hover{text-decoration:underline}
 .wgrid{display:grid;grid-template-columns:repeat(2,minmax(0,max-content));gap:0 14px}.mwl:hover{text-decoration:underline}
 .cc{display:inline-block;min-width:22px;padding:0 4px;border-radius:4px;background:#E8F3EC;color:#3B8A5A;font-size:11px;font-weight:700;text-align:center;line-height:17px}.cc-bad{background:#FBE9E7;color:var(--bad)}.cc-off{background:#EEE;color:var(--muted)}.cc-warn{background:#FFF3E0;color:var(--warn)}
@@ -2992,7 +3239,7 @@ main{padding-bottom:110px}
 <header><div class="brand"><div class="logo">✳</div><h1>PassWall 节点面板</h1></div><div class="sum" id="sum"></div>
 <div class="actions"><input id="q" placeholder="搜索名称 / WiFi / 备注 / 端口" oninput="render()" style="width:180px">
 <button class="pri" id="btnAll" onclick="checkAll()">全部检测</button><button class="m-hide" onclick="openImport()">从 frps 导入</button>
-<button class="m-hide" onclick="editRouter()">添加盒子</button><button onclick="openHist()">记录</button><button onclick="openSettings()">设置</button><button class="m-only" onclick="document.body.classList.toggle('more')" title="更多">⋯</button></div></header>
+<button class="m-hide" onclick="editRouter()">添加盒子</button><button onclick="openRisk()">风险扫描</button><button onclick="openHist()">记录</button><button onclick="openSettings()">设置</button><button class="m-only" onclick="document.body.classList.toggle('more')" title="更多">⋯</button></div></header>
 <button id="toTop" onclick="scrollTo({top:0,behavior:'smooth'})" title="回到顶部">↑</button>
 <main><div class="muted small" id="meta" style="margin-bottom:8px"></div><div id="list"></div></main>
 <div id="modal" class="modal" hidden onclick="if(event.target===this)closeM()"><div class="box"><div class="mh"><b id="mt"></b><button onclick="closeM()">×</button></div><div class="mb" id="mb"></div></div></div>
@@ -3037,6 +3284,40 @@ function wifiCell(w,cl,rid){if(w==null)return'<span class="off">—</span>';if(!
  return `<div class="wfl ${many&&open?"wgrid":""}">`+list.map(x=>{const b=[...new Set(x.b.filter(Boolean))].join("/");
   const n=cl?cl[x.ssid]:undefined;
   return `<div class="wf ${x.dis?"off":""}" title="${esc(x.ssid)}${n!=null?` · 在线 ${n} 台`:""}">${esc(x.ssid)}${b?` <span class="muted small">${b}</span>`:""}${x.dis?' <span class="small">已关</span>':n!=null?` <span class="cl ${n?"":"cl0"}">${n}台</span>`:""}</div>`}).join("")+"</div>"+tog}
+function riskBadge(r){const k=r.risk;if(!k||!k.risks||!k.risks.length)return"";const bad=k.risks.some(x=>x.level==="bad");
+ return ` <span class="pill ${bad?"p-bad":"p-warn"} xs" style="cursor:pointer" onclick="event.stopPropagation();openRisk('${r.id}')" title="${esc(k.risks.map(x=>x.title).join("\n"))}">⚠ 隐患 ${k.risks.length}</span>`}
+let RISKF=null;
+async function openRisk(only){RISKF=only||null;renderRisk()}
+function riskRows(){return S.routers.filter(r=>(!RISKF||r.id===RISKF)&&r.risk&&(r.risk.error||(r.risk.risks||[]).length))}
+function renderRisk(msg){const rows=riskRows();const n=S.routers.filter(r=>r.risk).length;
+ const last=Math.max(0,...S.routers.map(r=>r.risk?r.risk.time:0));
+ let h=`<p class="muted small">检查这几天出过事的配置隐患：每个 WiFi 一个节点程序（吃内存卡死）、5G 160MHz（苹果手机连不上）、没有每天自动重启、没有开机防火墙修复、WiFi 太多。
+ 每天北京时间 ${S.nightly&&S.nightly.hour>=0?S.nightly.hour+" 点":"（已关闭）"}早间巡检会自动扫一遍。</p>
+ <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0 12px"><button class="pri" id="rkScan" onclick="riskScan()">${RISKF?"重新扫描这台":"扫描全部盒子"}</button>
+ ${RISKF?`<button onclick="openRisk()">看全部盒子</button>`:""}<span class="muted small">${last?`上次扫描 ${ago(last)} · 已扫 ${n} 台`:"还没扫描过"}</span>${msg?`<span class="small">${msg}</span>`:""}</div>`;
+ if(!rows.length){h+=last?`<div class="okbox">✅ ${RISKF?"这台":"扫描过的盒子"}没有发现隐患</div>`:"";}
+ else{h+=(RISKF?"":`<div style="text-align:right;margin-bottom:8px"><button onclick="riskFixAll(this)">修复全部勾选（不重启 PassWall 的项）</button></div>`)+rows.map(r=>{const k=r.risk;
+  return `<div class="rkbox"><div class="rkh"><b>${esc(r.name)}</b> <span class="muted small">${r.port} · ${ago(k.time)}扫描${k.mem&&k.mem.avail!=null?` · 内存剩 ${k.mem.avail}MB`:""}</span>
+   ${(k.radios||[]).length?`<span class="muted small"> · ${k.radios.filter(x=>!x.disabled).map(x=>`${esc(x.band)} 信道${esc(x.channel)} ${esc(x.htmode)} ${x.count}个`).join("，")}</span>`:""}</div>
+   ${k.error?`<div class="bad small">扫描失败：${esc(k.error)}</div>`:k.risks.map(i=>`<label class="iss ${i.level==="bad"?"bad":"warn"}">${i.fix===false?'<span style="width:18px"></span>':`<input type="checkbox" class="rkc" data-id="${r.id}" value="${i.id}" ${i.heavy?"":"checked"}>`}
+    <div><b>${esc(i.title)}</b>${i.heavy?' <span class="pill p-warn xs">要重启 PassWall</span>':""}<div class="small">${esc(i.desc)}</div></div></label>`).join("")}
+   ${k.risks&&k.risks.some(i=>i.fix!==false)?`<div style="text-align:right;margin-top:6px"><button class="sm pri" onclick="riskFix('${r.id}',this)">修复这台勾选的</button></div>`:""}</div>`}).join("")}
+ openM(RISKF?R(RISKF).name+" · 风险扫描":"风险扫描 · 一键标准化",h)}
+async function riskScan(){const b=$("rkScan");b.disabled=true;b.textContent="扫描中…（全部盒子约 1 分钟）";
+ try{await api("/api/risk/scan",RISKF?{ids:[RISKF]}:{});await load();renderRisk()}catch(e){toast(e.message,6000);b.disabled=false;b.textContent="重新扫描"}}
+const RKT={singbox:"分流总节点改成 Sing-Box（要重启 PassWall，所有 WiFi 断几分钟）",he160:"5G 频宽改成 80MHz（5G WiFi 断约 10 秒）",reboot:"加每天自动重启",fw:"加开机防火墙自动修复（不断网）"};
+async function riskFix(id,btn){const fixes=[...document.querySelectorAll(`.rkc[data-id="${id}"]:checked`)].map(c=>c.value);if(!fixes.length)return toast("先勾选要修复的项目");
+ if(!await ask(`在「${R(id).name}」上修复：\n· `+fixes.map(f=>RKT[f]).join("\n· ")))return;
+ btn.disabled=true;btn.textContent="修复中…";
+ try{const r=await api("/api/risk/fix",{id,fixes});
+  if(r.restarting){rsToast(r,"已修复："+r.done.join("、"));closeM();load()}else{toast("已修复："+r.done.join("、"),6000);await load();renderRisk()}}
+ catch(e){toast(e.message,8000);btn.disabled=false;btn.textContent="修复这台勾选的"}}
+async function riskFixAll(btn){const m={};document.querySelectorAll(".rkc:checked").forEach(c=>{if(c.value!=="singbox")(m[c.dataset.id]=m[c.dataset.id]||[]).push(c.value)});
+ const ids=Object.keys(m);if(!ids.length)return toast("没有可以批量修的项目（改 Sing-Box 要重启 PassWall，请逐台修）");
+ if(!await ask(`批量修复 ${ids.length} 台盒子（不包括「改 Sing-Box」，那个要逐台挑时间修）：\n`+ids.map(id=>`· ${R(id).name}：${m[id].map(f=>RKT[f].replace(/（.*）/,"")).join("、")}`).join("\n")))return;
+ btn.disabled=true;let ok=0,fail=[];
+ for(const id of ids){btn.textContent=`修复中 ${ok+fail.length+1}/${ids.length}…`;try{await api("/api/risk/fix",{id,fixes:m[id]});ok++}catch(e){fail.push(R(id).name+"："+e.message)}}
+ await load();renderRisk(`<span class="ok">已修 ${ok} 台</span>${fail.length?` <span class="bad">失败 ${fail.length} 台</span>`:""}`);if(fail.length)toast(fail.join("\n"),10000)}
 function memBadge(s){const m=s.mem;if(!m||m.avail==null||m.avail>=120)return"";return ` <span class="pill ${m.avail<60?"p-bad":"p-warn"} xs" title="可用内存 ${m.avail} MB / 共 ${m.total} MB。内存满了 WiFi 会连上没网、后台打不开">🧠 内存剩 ${m.avail}MB</span>`}
 function upBadge(s){const u=s.uptime;if(u==null||u>=1800)return"";return ` <span class="pill p-warn xs" title="盒子开机 ${Math.round(u/60)} 分钟">🔄 ${u<60?"刚重启":Math.round(u/60)+" 分钟前重启"}</span>`}
 function mwLine(r){const s=r.status||{},m=r.mwsum,l=s.mw;if(!m&&!l)return"";
@@ -3085,7 +3366,7 @@ function render(){
  rs.map(r=>{const s=r.status||{},l=lvl(r),[lt,lc]=LV[l];
   return `<tr class="${SEL.has(r.id)?"sel":""}"><td class="ck"><input type="checkbox" ${SEL.has(r.id)?"checked":""} onclick="selOne('${r.id}',this.checked)"></td>
   <td class="c-st">${r.restarting?'<span class="pill p-warn"><i></i>重启中</span>':`<span class="pill p-${lc}"><i></i>${lt}</span>`}</td>
-  <td class="c-name"><b>${esc(r.name)}</b>${r.new?' <span class="tag" style="background:#E8F3EC;color:#3B8A5A" title="frps 自动加入的新盒子，点「编辑」改个名字后标记消失">新</span>':""}${r.auto_switch?' <span class="tag" title="已开启自动切换节点">自动</span>':""}${expBadge(r)}${upBadge(s)}${memBadge(s)}${r.note?` <span class="muted small">${esc(r.note)}</span>`:""}
+  <td class="c-name"><b>${esc(r.name)}</b>${r.new?' <span class="tag" style="background:#E8F3EC;color:#3B8A5A" title="frps 自动加入的新盒子，点「编辑」改个名字后标记消失">新</span>':""}${r.auto_switch?' <span class="tag" title="已开启自动切换节点">自动</span>':""}${expBadge(r)}${upBadge(s)}${memBadge(s)}${riskBadge(r)}${r.note?` <span class="muted small">${esc(r.note)}</span>`:""}
   ${r.restarting?`<div class="small warn">⟳ ${esc(r.restarting.label)}：PassWall 重启中（${Math.floor(r.restarting.elapsed/60)}分${r.restarting.elapsed%60}秒 / ${eta(r.restarting.eta)}）</div>`:r.auto_running?'<div class="small warn">⟳ 正在自动切换节点…</div>':(s.msg?`<div class="small ${lc}">${esc(s.msg)}</div>`:"")}
   ${mwLine(r)}
   ${r.auto_log&&Date.now()/1000-r.auto_log.time<86400?`<div class="small ${r.auto_log.fixed?"ok":"bad"}">⟳ ${ago(r.auto_log.time)}：${esc(r.auto_log.text)}</div>`:""}</td>
@@ -3379,6 +3660,8 @@ async function openImport(){openM("从 frps 导入",'<p class="muted">正在读�
  $("impBtn").onclick=async()=>{const items=[...document.querySelectorAll(".imp:checked")].map(c=>r.items[+c.dataset.i]);if(!items.length)return toast("没选");
   try{const x=await api("/api/router/bulk_add",{items});closeM();toast(`导入了 ${x.added} 台，开始检测…`);await load();checkAll()}catch(e){toast(e.message)}}}
  catch(e){$("mb").innerHTML=`<p class="bad">${esc(e.message)}</p>`}}
+async function runNightly(){if(!await ask("现在跑一次早间巡检？\n会扫描所有盒子的隐患，并给多 WiFi 盒子逐个体检（几分钟），完成后推送汇总。"))return;
+ try{await api("/api/nightly/run",{});toast("早间巡检已开始，完成后会推送汇总",6000)}catch(e){toast(e.message,6000)}}
 async function openSettings(){const s=await api("/api/settings");const ph=x=>x?"已设置，留空不改":"";
  openM("设置",`<div class="form"><div class="sec" style="border:0;padding:0;margin:0">frps 面板</div>
  <label>frps 面板地址</label><input id="s_fu" value="${esc(s.frps.url)}"><label>frps 用户名</label><input id="s_fn" value="${esc(s.frps.user)}">
@@ -3387,6 +3670,9 @@ async function openSettings(){const s=await api("/api/settings");const ph=x=>x?"
  <div class="sec">软路由后台（默认值）</div><label>默认 IP</label><input id="s_rh" value="${esc(s.router_host)}">
  <label>默认用户名</label><input id="s_du" value="${esc(s.default_luci_user)}"><label>默认密码</label><input id="s_dp" type="password" placeholder="${ph(s.default_luci_password_set)}">
  <div class="sec">检测</div><label>自动检测间隔（分钟）</label><input id="s_iv" value="${esc(s.check_interval_min)}" placeholder="0 = 关闭">
+ <label>早间巡检时间（北京时间几点，-1 = 关闭）</label><input id="s_nh" value="${esc(s.nightly_hour??5)}" placeholder="5">
+ <div class="muted small">每天这个时间：扫描隐患 + 多 WiFi 盒子逐个体检，卡死的节点程序和防火墙自动修，完成后推送汇总。<a href="#" onclick="event.preventDefault();runNightly()">现在跑一次</a></div>
+ <label>一键标准化加的「每天自动重启」时间（北京时间几点）</label><input id="s_rh" value="${esc(s.reboot_hour??7)}" placeholder="7">
  <label>外网测试地址</label><input id="s_tu" value="${esc(s.test_url)}">
  <div class="sec">自动切换节点</div><label>全部盒子</label><div style="display:flex;gap:8px"><button type="button" onclick="autoAll(true)">全部开启</button><button type="button" onclick="autoAll(false)">全部关闭</button></div>
  <div class="sec">掉线通知（可选）</div><label>企业微信/钉钉机器人 Webhook</label><input id="s_wh" value="${esc(s.notify_webhook)}">
@@ -3417,7 +3703,7 @@ async function doUpdate(){if(!await ask("更新面板？更新时面板会重启
   $("upInfo").textContent="面板还没起来，请稍后手动刷新"}
  catch(e){toast(e.message,6000);b.disabled=false;b.textContent="立即更新"}}
 async function saveSettings(){const b={frps:{url:$("s_fu").value,user:$("s_fn").value,password:$("s_fp").value},router_host:$("s_rh").value,default_luci_user:$("s_du").value,
- default_luci_password:$("s_dp").value,check_interval_min:$("s_iv").value,test_url:$("s_tu").value,notify_webhook:$("s_wh").value,
+ default_luci_password:$("s_dp").value,check_interval_min:$("s_iv").value,nightly_hour:$("s_nh").value,reboot_hour:$("s_rh").value,test_url:$("s_tu").value,notify_webhook:$("s_wh").value,
  telegram:{bot_token:$("s_tt").value,chat_id:$("s_tc").value},panel_user:$("s_pu").value,panel_password:$("s_pp").value,
  allow_ips:$("s_ip").value,auto_import:$("s_ai").checked};
  try{await api("/api/settings/save",b);closeM();toast(b.panel_password?"已保存，面板密码已改，请重新登录":"已保存");load()}catch(e){toast(e.message)}}
