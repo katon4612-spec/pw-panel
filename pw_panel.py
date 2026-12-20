@@ -1000,10 +1000,13 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
         tok = secrets.token_hex(4)
         d = f"/tmp/pw_mwchk_{tok}"
         lines = [f"for x in /tmp/pw_mwchk_*; do case $x in {d}*) ;; *) rm -rf $x;; esac; done; mkdir -p {d}",
-                 "run(){ { echo '#IP'; curl -s -m 8 --interface $2 'http://ip-api.com/line/?fields=status,country,countryCode,query'; "
+                 # 出口 IP 用固定地址直连 ip-api（--resolve），不依赖盒子自己的 DNS：DNS 坏了也能测出真实出口
+                 "run(){ { echo '#IP'; curl -s -m 10 --interface $2 --resolve ip-api.com:80:208.95.112.1 'http://ip-api.com/line/?fields=status,country,countryCode,query'; "
                  "echo; echo '#DNS'; curl -s -L -m 10 --interface $2 http://edns.ip-api.com/json; "
                  "echo; echo '#TK'; curl -s -o /dev/null -m 10 -w '%{http_code} %{time_total}' --interface $2 https://www.tiktok.com/; "
                  f"}} > {d}/$1.tmp 2>&1; mv {d}/$1.tmp {d}/$1.out; }}"]
+        # 顺便测一下盒子自己的 DNS（手机连 WiFi 用的也是它）
+        lines.append(f"{{ ok=0; for h in www.google.com www.baidu.com; do nslookup $h 127.0.0.1 2>/dev/null | grep -A1 '^Name' | grep -q 'Address' && ok=$((ok+1)); done; echo $ok; }} > {d}/boxdns.txt &")
         for k, (i, g) in enumerate(todo):
             lines.append(f"run {i} {g['src']} &" + (" wait" if k % 4 == 3 else ""))
         lines.append(f"wait; touch {d}/END")
@@ -1014,12 +1017,14 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
         if "STARTED" not in o:
             raise Err("盒子上启动体检失败：" + o[-200:])
         got, done, fails = {}, False, 0
+        self._boxdns = None
         deadline = time.time() + min(300, 40 + 30 * ((len(todo) + 3) // 4))
         while time.time() < deadline and not done:
             time.sleep(3)
             try:
                 _, out = self.sh(f"for f in {d}/*.out; do [ -f \"$f\" ] || continue; b=${{f##*/}}; "
                                  "echo \"##F ${b%.out}\"; cat \"$f\"; echo; done; "
+                                 f"[ -f {d}/boxdns.txt ] && echo \"##BOXDNS $(cat {d}/boxdns.txt)\"; "
                                  f"[ -f {d}/END ] && echo '##END'", timeout=20)
                 fails = 0
             except (Err, *NETERR):
@@ -1027,6 +1032,10 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
                 if fails >= 5:
                     break
                 continue
+            m_dns = re.search(r"^##BOXDNS (\d+)", out, re.M)
+            if m_dns:
+                self._boxdns = int(m_dns.group(1))
+                out = re.sub(r"^##BOXDNS \d+\n?", "", out, flags=re.M)
             for k, body in re.findall(r"^##F (\d+)\n(.*?)(?=^##F \d+\n|^##END|\Z)", out, re.S | re.M):
                 got[int(k)] = body
             done = "##END" in out
@@ -1056,6 +1065,13 @@ echo "#PROC"; ls /tmp/etc/passwall/ 2>/dev/null | grep -E '^TCP.*\.json$'"""
             r_["clients"] = sum((live.get("clients") or {}).get(x["ssid"], 0) for x in g.get("ssids", [])) if live else None
             r_["proc"] = bool(g.get("rule")) and any(f"_{g['rule']}_" in f for f in procs)
         issues = []
+        bd = getattr(self, "_boxdns", None)
+        if bd is not None and bd < 2:
+            issues.append({"id": "boxdns", "level": "bad",
+                           "title": "盒子 DNS 解析失败" if bd == 0 else "盒子 DNS 时好时坏",
+                           "desc": "盒子自己查域名（谷歌/百度）" + ("全部失败" if bd == 0 else "有一个失败") +
+                                   "。手机连 WiFi 也用这个 DNS，会出现网页打不开、时好时坏。常见原因：盒子外网不稳、节点慢或 PassWall 的 DNS 没起来。"
+                                   "可以先重启 PassWall；如果还不行，查一下盒子外网和节点线路。"})
         if live.get("fw_missing"):
             issues.append({"id": "fw", "level": "bad", "title": f"{len(live['fw_missing'])} 个 WiFi 没被防火墙放行（手机连上一直转圈）",
                            "desc": "、".join(live["fw_missing"]) + "：盒子开机时防火墙比 WiFi 先启动，漏掉了这些 WiFi，手机拿不到 IP。"
