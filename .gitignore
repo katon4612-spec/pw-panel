@@ -3,3 +3,4 @@ __pycache__/
 pw_panel_config.json
 pw_panel_history.jsonl
 pw_panel_status.json
+pw_panel_session.key

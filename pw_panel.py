@@ -10,7 +10,7 @@ PassWall 节点状态面板（单文件，只用 Python 自带库，无需安装
       读 PassWall 配置（当前节点、节点列表）→ 调 PassWall 自带的检测接口测谷歌/百度 →
       需要时切换节点或用分享链接添加节点。路由器上不用装任何东西。
 """
-import base64, http.client, ipaddress, json, os, re, secrets, socket, ssl, sys, threading, time, traceback
+import base64, hashlib, hmac, http.client, ipaddress, json, os, re, secrets, socket, ssl, sys, threading, time, traceback
 import urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -2965,6 +2965,52 @@ LOGIN_FAILS = {}   # ip -> {"n": 次数, "first": 时间, "until": 锁定到}
 FAIL_MAX, FAIL_WINDOW, LOCK_SECS = 5, 600, 1800
 
 
+SESSION_COOKIE = "pwp_session"
+SESSION_DAYS = 30
+
+
+def _session_key():
+    fn = os.path.join(BASE, "pw_panel_session.key")
+    try:
+        with open(fn, "rb") as f:
+            k = f.read()
+        if len(k) >= 32:
+            return k
+    except OSError:
+        pass
+    k = secrets.token_bytes(32)
+    with open(fn, "wb") as f:
+        f.write(k)
+    try:
+        os.chmod(fn, 0o600)
+    except OSError:
+        pass
+    return k
+
+
+SESSION_KEY = _session_key()
+
+
+def _session_sig(exp):
+    # 签名里带上当前账号密码：改密码后旧登录自动失效
+    msg = f"{CFG.get('panel_user','')}|{CFG.get('panel_password','')}|{exp}".encode("utf-8")
+    return hmac.new(SESSION_KEY, msg, hashlib.sha256).hexdigest()
+
+
+def session_make():
+    exp = int(time.time()) + SESSION_DAYS * 86400
+    return f"{exp}.{_session_sig(exp)}"
+
+
+def session_ok(tok):
+    try:
+        exp_s, sig = tok.split(".", 1)
+        exp = int(exp_s)
+    except (ValueError, AttributeError):
+        return False
+    return exp > time.time() and hmac.compare_digest(sig, _session_sig(exp))
+
+
 def ip_allowed(ip):
     rules = [x.strip() for x in str(CFG.get("allow_ips") or "").replace("，", ",").split(",") if x.strip()]
     if not rules or ip in ("127.0.0.1", "::1"):
@@ -2997,38 +3043,93 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _auth(self):
+    def _cookie(self, name):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == name:
+                return v
+        return ""
+
+    def _locked(self, ip):
+        f = LOGIN_FAILS.get(ip)
+        now = time.time()
+        if f and f.get("until", 0) > now:
+            return int((f["until"] - now) / 60) + 1
+        return 0
+
+    def _fail(self, ip):
+        """记一次密码错误；返回 True 表示已被锁定"""
+        now = time.time()
+        f = LOGIN_FAILS.get(ip)
+        if not f or now - f.get("first", 0) > FAIL_WINDOW:
+            f = {"n": 0, "first": now}
+        f["n"] += 1
+        if f["n"] >= FAIL_MAX:
+            f["until"] = now + LOCK_SECS
+            print(f"[安全] {ip} 密码连续错误 {FAIL_MAX} 次，已锁定 {LOCK_SECS // 60} 分钟")
+            hist(None, "security", f"{ip} 面板密码连续错误 {FAIL_MAX} 次，已锁定 {LOCK_SECS // 60} 分钟", ok=False)
+        LOGIN_FAILS[ip] = f
+        return bool(f.get("until"))
+
+    def _auth(self, path="/"):
         ip = self.client_address[0]
         if not ip_allowed(ip):
             self._deny(403, f"这个 IP（{ip}）不在面板的访问白名单里")
             return False
-        f = LOGIN_FAILS.get(ip)
-        now = time.time()
-        if f and f.get("until", 0) > now:
-            self._deny(403, f"密码错误次数太多，这个 IP 已被锁定，{int((f['until'] - now) / 60) + 1} 分钟后再试")
+        mins = self._locked(ip)
+        if mins:
+            self._deny(403, f"密码错误次数太多，这个 IP 已被锁定，{mins} 分钟后再试")
             return False
+        if session_ok(self._cookie(SESSION_COOKIE)):
+            return True
+        # 兼容旧的浏览器弹窗登录（Basic），已保存的书签/脚本照常能用
         exp = "Basic " + base64.b64encode(f"{CFG['panel_user']}:{CFG['panel_password']}".encode()).decode()
         got = self.headers.get("Authorization", "")
-        if secrets.compare_digest(got.encode("utf-8", "replace"), exp.encode()):
+        if got and secrets.compare_digest(got.encode("utf-8", "replace"), exp.encode()):
             LOGIN_FAILS.pop(ip, None)
             return True
-        if got:  # 带了账号密码但不对，才算一次失败
-            if not f or now - f.get("first", 0) > FAIL_WINDOW:
-                f = {"n": 0, "first": now}
-            f["n"] += 1
-            if f["n"] >= FAIL_MAX:
-                f["until"] = now + LOCK_SECS
-                print(f"[安全] {ip} 密码连续错误 {FAIL_MAX} 次，已锁定 {LOCK_SECS // 60} 分钟")
-                hist(None, "security", f"{ip} 面板密码连续错误 {FAIL_MAX} 次，已锁定 {LOCK_SECS // 60} 分钟", ok=False)
-            LOGIN_FAILS[ip] = f
-            if f.get("until"):
-                self._deny(403, "密码错误次数太多，这个 IP 已被锁定 30 分钟")
-                return False
-        self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="PassWall Panel", charset="UTF-8"')
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+        if got and self._fail(ip):
+            self._deny(403, "密码错误次数太多，这个 IP 已被锁定 30 分钟")
+            return False
+        if path.startswith("/api/"):
+            self._send(401, {"ok": False, "error": "登录已过期，请刷新页面重新登录", "login": True})
+        else:
+            self._redirect("/login")
         return False
+
+    def _redirect(self, to, cookie=None):
+        self.send_response(303)
+        self.send_header("Location", to)
+        if cookie is not None:
+            self.send_header("Set-Cookie", cookie)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def _login_page(self, msg=""):
+        m = f"<div class=err>{msg}</div>" if msg else ""
+        self._send(200, html=LOGIN_PAGE.replace("{{MSG}}", m))
+
+    def _do_login(self):
+        ip = self.client_address[0]
+        if not ip_allowed(ip):
+            return self._deny(403, f"这个 IP（{ip}）不在面板的访问白名单里")
+        mins = self._locked(ip)
+        if mins:
+            return self._login_page(f"密码错误次数太多，这个 IP 已被锁定，{mins} 分钟后再试")
+        n = min(int(self.headers.get("Content-Length") or 0), 4096)
+        form = urllib.parse.parse_qs((self.rfile.read(n) if n else b"").decode("utf-8", "replace"))
+        u = (form.get("user") or [""])[0]
+        pw = (form.get("password") or [""])[0]
+        ok_u = secrets.compare_digest(u.encode(), str(CFG.get("panel_user", "")).encode())
+        ok_p = secrets.compare_digest(pw.encode(), str(CFG.get("panel_password", "")).encode())
+        if ok_u and ok_p:
+            LOGIN_FAILS.pop(ip, None)
+            ck = f"{SESSION_COOKIE}={session_make()}; Path=/; Max-Age={SESSION_DAYS * 86400}; HttpOnly; SameSite=Lax"
+            return self._redirect("/", ck)
+        if self._fail(ip):
+            return self._login_page("密码错误次数太多，这个 IP 已被锁定 30 分钟")
+        return self._login_page("账号或密码不对")
 
     def _send(self, code, obj=None, html=None):
         if html is not None:
@@ -3043,9 +3144,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if not self._auth():
-            return
         p = urllib.parse.urlparse(self.path).path
+        if p == "/login":
+            if not ip_allowed(self.client_address[0]):
+                return self._deny(403, f"这个 IP（{self.client_address[0]}）不在面板的访问白名单里")
+            return self._login_page()
+        if p == "/logout":
+            return self._redirect("/login", f"{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+        if not self._auth(p):
+            return
         if p == "/":
             return self._send(200, html=PAGE)
         if p == "/api/state":
@@ -3066,9 +3173,11 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        if not self._auth():
-            return
         p = urllib.parse.urlparse(self.path).path
+        if p == "/login":
+            return self._do_login()
+        if not self._auth(p):
+            return
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n) if n else b"{}"
         if "application/json" not in (self.headers.get("Content-Type") or ""):
@@ -3092,6 +3201,20 @@ class Handler(BaseHTTPRequestHandler):
 
 
 # ---------------------------------------------------------------- 页面
+LOGIN_PAGE = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>登录 · PassWall 节点面板</title>
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F5F4EE;color:#1F1E1D;font:15px -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+form{background:#fff;padding:32px 28px;border-radius:14px;box-shadow:0 2px 16px rgba(0,0,0,.07);width:300px;max-width:88vw}
+h1{font-size:20px;margin:0 0 20px}label{display:block;font-size:13px;color:#6b6a66;margin:12px 0 6px}
+input{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #ddd9cf;border-radius:8px;font-size:15px}
+button{width:100%;margin-top:20px;padding:11px;border:0;border-radius:8px;background:#D97757;color:#fff;font-size:15px;cursor:pointer}
+.err{background:#fdecea;color:#b3261e;padding:8px 10px;border-radius:8px;font-size:13px;margin-bottom:8px}</style></head>
+<body><form method="post" action="/login"><h1>PassWall 节点面板</h1>{{MSG}}
+<label>账号</label><input name="user" autocomplete="username" autofocus required>
+<label>密码</label><input name="password" type="password" autocomplete="current-password" required>
+<button type="submit">登录</button></form></body></html>"""
+
+
 PAGE = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>PassWall 节点面板</title>
 <style>
@@ -3239,7 +3362,7 @@ main{padding-bottom:110px}
 <header><div class="brand"><div class="logo">✳</div><h1>PassWall 节点面板</h1></div><div class="sum" id="sum"></div>
 <div class="actions"><input id="q" placeholder="搜索名称 / WiFi / 备注 / 端口" oninput="render()" style="width:180px">
 <button class="pri" id="btnAll" onclick="checkAll()">全部检测</button><button class="m-hide" onclick="openImport()">从 frps 导入</button>
-<button class="m-hide" onclick="editRouter()">添加盒子</button><button onclick="openRisk()">风险扫描</button><button onclick="openHist()">记录</button><button onclick="openSettings()">设置</button><button class="m-only" onclick="document.body.classList.toggle('more')" title="更多">⋯</button></div></header>
+<button class="m-hide" onclick="editRouter()">添加盒子</button><button onclick="openRisk()">风险扫描</button><button onclick="openHist()">记录</button><button onclick="openSettings()">设置</button><button class="m-hide" onclick="location.href='/logout'">退出</button><button class="m-only" onclick="document.body.classList.toggle('more')" title="更多">⋯</button></div></header>
 <button id="toTop" onclick="scrollTo({top:0,behavior:'smooth'})" title="回到顶部">↑</button>
 <main><div class="muted small" id="meta" style="margin-bottom:8px"></div><div id="list"></div></main>
 <div id="modal" class="modal" hidden onclick="if(event.target===this)closeM()"><div class="box"><div class="mh"><b id="mt"></b><button onclick="closeM()">×</button></div><div class="mb" id="mb"></div></div></div>
@@ -3264,7 +3387,7 @@ const LV={ok:["正常","ok"],node_bad:["节点异常","bad"],error:["出错","ba
 const ORD={node_bad:0,dns_bad:0.5,error:1,no_wan:2,disabled:3,offline:4,none:5,ok:6};
 let S={routers:[]},FILTER=null,NODES=null;
 async function api(p,b){const o=b===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)};
- const r=await fetch(p,o);const j=await r.json();if(b!==undefined&&!j.ok)throw new Error(j.error||"失败");return j}
+ const r=await fetch(p,o);if(r.status===401){location.href="/login";throw new Error("登录已过期")}const j=await r.json();if(b!==undefined&&!j.ok)throw new Error(j.error||"失败");return j}
 function ask(t){return new Promise(res=>{$("askT").textContent=t;$("ask").hidden=false;const done=v=>{$("ask").hidden=true;res(v)};
  $("askY").onclick=()=>done(true);$("askN").onclick=()=>done(false);$("askY").focus()})}
 function eta(sec){return sec>=90?`约 ${Math.round(sec/60)} 分钟`:`约 ${Math.max(20,sec)} 秒`}
